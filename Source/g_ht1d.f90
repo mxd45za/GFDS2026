@@ -121,7 +121,9 @@ MODULE G_HT1D
                     UBOUND(SF%LAYER_INDEX,1)<NWP+1) RETURN
             ELSE
                 ! HT3D uses the wall-specific solid grid.
-                IF (ONE_D%PYROLYSIS_MODEL/=PYROLYSIS_NONE) RETURN
+                ! Prescribed HRRPUA burning is supported by the directional
+                ! sweeps below; only predicted solid pyrolysis is excluded
+                ! by the model check above.
                 IF (UBOUND(ONE_D%X,1)<NWP) RETURN
             ENDIF
 
@@ -1008,7 +1010,8 @@ MODULE G_HT1D
             FUEL_INDEX = REAC_FUEL_INDEX_D(1)
             IF (FUEL_INDEX<1 .OR. FUEL_INDEX>N_TRACKED_SPECIES_IN) RETURN
             IF (DX_D(BASE+1)>TWO_EPSILON_EB) Q_S_D(BASE+1) = Q_S_D(BASE+1) - &
-                WALL_M_DOT_ADJUST_D(IW,FUEL_INDEX)*SF_H_V_D(SF_IDX)/DX_D(BASE+1)
+                WALL_M_DOT_ADJUST_D(IW,FUEL_INDEX)*SF_H_V_D(SF_IDX)/ &
+                (DX_D(BASE+1)*REAL(MAX(1,HT_DIM_D(LINE)),EB))
         END SUBROUTINE HT1D_PREPARE_SOURCE_GPU
 
         ATTRIBUTES(GLOBAL) SUBROUTINE HT1D_UPDATE_IGNITION_GPU(N_LINES,WALL_INDEX_D,LINE_TYPE_D,SURF_INDEX_D,WALL_TMP_F_D, &
