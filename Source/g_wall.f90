@@ -840,7 +840,7 @@ MODULE G_WALL
                 GM%SURF_LB,GM%SURF_UB,GM%WALL_LB,GM%WALL_UB,IBP1,JBP1,KBP1)
 
             CALL WALL_SPECIFIED_MASS_FLUX_GPU<<<GRDD_1D,BLKD_1D,0,GM%STRM>>>(TOTAL_WALL_CELLS, N_TRACKED_SPECIES, GM%WALL_TOPO_AOS, &
-                GM%WALL_SF_INDEX, GM%WALL_PRESSURE_ZONE, SF_SPECIES_BC_INDEX, HVAC_SPECIES_BC_OVERRIDE_D, &
+                GM%WALL_SF_INDEX, GM%WALL_PRESSURE_ZONE, SF_SPECIES_BC_INDEX, SF_PYROLYSIS_MODEL, HVAC_SPECIES_BC_OVERRIDE_D, &
                 SF_MASS_FLUX, SF_M_DOT_G_PP_ADJUST_FAC, &
                 SF_M_DOT_G_PP_ACTUAL_FAC, SF_RAMP_MF_INDEX, SF_RAMP_MF_TAU, GM%WALL_T_IGN, GM%WALL_BURN_DURATION, &
                 SF_N_QDOTPP_REF,SF_N_THICK_REF,SF_HRRPUA_INT_INDEX,SF_QREF_INDEX,SF_E2T_INDEX,SF_THICK2QREF, &
@@ -1999,7 +1999,7 @@ MODULE G_WALL
         END SUBROUTINE WALL_BC_RHO_D_F_GPU
 
         ATTRIBUTES(GLOBAL) SUBROUTINE WALL_SPECIFIED_MASS_FLUX_GPU(TOTAL_WALL_CELLS, N_TRACKED_SPECIES, WALL_TOPO, &
-            WALL_SF_INDEXD, WALL_PRESSURE_ZONED, SF_SPECIES_BC_INDEXD, HVAC_SPECIES_BC_OVERRIDE_D, SF_MASS_FLUXD, &
+            WALL_SF_INDEXD, WALL_PRESSURE_ZONED, SF_SPECIES_BC_INDEXD, SF_PYROLYSIS_MODEL_D, HVAC_SPECIES_BC_OVERRIDE_D, SF_MASS_FLUXD, &
             SF_M_DOT_G_PP_ADJUST_FACD, &
             SF_M_DOT_G_PP_ACTUAL_FACD, SF_RAMP_MF_INDEXD, SF_RAMP_MF_TAUD, WALL_T_IGND, WALL_BURN_DURATIOND, &
             SF_N_QDOTPP_REFD,SF_N_THICK_REFD,SF_HRRPUA_INT_INDEXD,SF_QREF_INDEXD,SF_E2T_INDEXD,SF_THICK2QREFD, &
@@ -2022,7 +2022,7 @@ MODULE G_WALL
             REAL(EB), VALUE :: R0D_IN, T_IN, DT_IN, T_BEGIN_IN
 
             INTEGER, DEVICE, DIMENSION(0:*) :: WALL_SF_INDEXD, WALL_PRESSURE_ZONED
-            INTEGER, DEVICE, DIMENSION(0:*) :: SF_SPECIES_BC_INDEXD,HVAC_SPECIES_BC_OVERRIDE_D
+            INTEGER, DEVICE, DIMENSION(0:*) :: SF_SPECIES_BC_INDEXD,SF_PYROLYSIS_MODEL_D,HVAC_SPECIES_BC_OVERRIDE_D
             INTEGER, DEVICE, DIMENSION(SURF_LB:SURF_UB,1:*) :: SF_RAMP_MF_INDEXD
             INTEGER, DEVICE, DIMENSION(0:*) :: SF_N_QDOTPP_REFD,SF_N_THICK_REFD
             INTEGER, DEVICE, DIMENSION(SURF_LB:SURF_UB,1:MAX_QDOTPP_REF) :: SF_HRRPUA_INT_INDEXD,SF_QREF_INDEXD,SF_E2T_INDEXD
@@ -2165,40 +2165,49 @@ MODULE G_WALL
             ENDIF
 
             MFT = 0._EB
-            DO N=1,N_TRACKED_SPECIES
-                IF (ABS(SF_MASS_FLUXD(SF_IDX,N)) > TWO_EPSILON_EB) THEN
-                    IF (SF_N_QDOTPP_REFD(SF_IDX)>0 .AND. N_REACTIONS_IN>=1) THEN
-                        IF (PREDICTOR_FLAG==1) THEN
-                            IF (WALL_T_IGND(IW)<=T_IN) THEN
-                                WALL_M_DOT_G_PP_ACTUALD(IW,N) = QDOTPP*SF_MASS_FLUXD(SF_IDX,N)
-                            ELSE
-                                WALL_M_DOT_G_PP_ACTUALD(IW,N) = 0._EB
-                            ENDIF
-                        ENDIF
-                    ELSE
-                        IF (ABS(WALL_T_IGND(IW)-T_BEGIN_IN) < SPACING(WALL_T_IGND(IW)) .AND. SF_RAMP_MF_INDEXD(SF_IDX,N)>=1) THEN
-                            IF (PREDICTOR_FLAG == 1) THEN
-                                TSI = T_IN + DT_IN
-                            ELSE
-                                TSI = T_IN
+            IF (SF_PYROLYSIS_MODEL_D(SF_IDX)==PYROLYSIS_PREDICTED) THEN
+                ! The GPU solid solver has already computed the predictive
+                ! pyrolysis flux for this wall. Preserve it and use it to form
+                ! the gas-side species and normal-velocity boundary condition.
+                DO N=1,N_TRACKED_SPECIES
+                    MFT = MFT + WALL_M_DOT_G_PP_ADJUSTD(IW,N)
+                ENDDO
+            ELSE
+                DO N=1,N_TRACKED_SPECIES
+                    IF (ABS(SF_MASS_FLUXD(SF_IDX,N)) > TWO_EPSILON_EB) THEN
+                        IF (SF_N_QDOTPP_REFD(SF_IDX)>0 .AND. N_REACTIONS_IN>=1) THEN
+                            IF (PREDICTOR_FLAG==1) THEN
+                                IF (WALL_T_IGND(IW)<=T_IN) THEN
+                                    WALL_M_DOT_G_PP_ACTUALD(IW,N) = QDOTPP*SF_MASS_FLUXD(SF_IDX,N)
+                                ELSE
+                                    WALL_M_DOT_G_PP_ACTUALD(IW,N) = 0._EB
+                                ENDIF
                             ENDIF
                         ELSE
-                            IF (PREDICTOR_FLAG == 1) THEN
-                                TSI = T_IN + DT_IN - WALL_T_IGND(IW)
+                            IF (ABS(WALL_T_IGND(IW)-T_BEGIN_IN) < SPACING(WALL_T_IGND(IW)) .AND. SF_RAMP_MF_INDEXD(SF_IDX,N)>=1) THEN
+                                IF (PREDICTOR_FLAG == 1) THEN
+                                    TSI = T_IN + DT_IN
+                                ELSE
+                                    TSI = T_IN
+                                ENDIF
                             ELSE
-                                TSI = T_IN - WALL_T_IGND(IW)
+                                IF (PREDICTOR_FLAG == 1) THEN
+                                    TSI = T_IN + DT_IN - WALL_T_IGND(IW)
+                                ELSE
+                                    TSI = T_IN - WALL_T_IGND(IW)
+                                ENDIF
                             ENDIF
+                            RAMP_FACTOR = EVALUATE_RAMP_DEVICE(TSI,SF_RAMP_MF_INDEXD(SF_IDX,N),SF_RAMP_MF_TAUD(SF_IDX,N), &
+                                                               RAMP_T_MIND,RAMP_SPAND,RAMP_RDTD,RAMP_NPOINTSD,RAMP_OFFSETD,RAMP_INTERPD)
+                            WALL_M_DOT_G_PP_ACTUALD(IW,N) = RAMP_FACTOR*SF_MASS_FLUXD(SF_IDX,N)
                         ENDIF
-                        RAMP_FACTOR = EVALUATE_RAMP_DEVICE(TSI,SF_RAMP_MF_INDEXD(SF_IDX,N),SF_RAMP_MF_TAUD(SF_IDX,N), &
-                                                           RAMP_T_MIND,RAMP_SPAND,RAMP_RDTD,RAMP_NPOINTSD,RAMP_OFFSETD,RAMP_INTERPD)
-                        WALL_M_DOT_G_PP_ACTUALD(IW,N) = RAMP_FACTOR*SF_MASS_FLUXD(SF_IDX,N)
+                        WALL_M_DOT_G_PP_ADJUSTD(IW,N) = WALL_M_DOT_G_PP_ACTUALD(IW,N)* &
+                            SF_M_DOT_G_PP_ADJUST_FACD(SF_IDX)*WALL_AREA_ADJUSTD(IW)
+                        WALL_M_DOT_G_PP_ACTUALD(IW,N) = WALL_M_DOT_G_PP_ACTUALD(IW,N)*SF_M_DOT_G_PP_ACTUAL_FACD(SF_IDX)
                     ENDIF
-                    WALL_M_DOT_G_PP_ADJUSTD(IW,N) = WALL_M_DOT_G_PP_ACTUALD(IW,N)* &
-                        SF_M_DOT_G_PP_ADJUST_FACD(SF_IDX)*WALL_AREA_ADJUSTD(IW)
-                    WALL_M_DOT_G_PP_ACTUALD(IW,N) = WALL_M_DOT_G_PP_ACTUALD(IW,N)*SF_M_DOT_G_PP_ACTUAL_FACD(SF_IDX)
-                ENDIF
-                MFT = MFT + WALL_M_DOT_G_PP_ADJUSTD(IW,N)
-            ENDDO
+                    MFT = MFT + WALL_M_DOT_G_PP_ADJUSTD(IW,N)
+                ENDDO
+            ENDIF
 
             IF (ABS(MFT) <= TWO_EPSILON_EB) THEN
                 DO N=1,N_TRACKED_SPECIES

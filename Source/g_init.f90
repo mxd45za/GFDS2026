@@ -21,9 +21,8 @@ MODULE G_INIT
 
             IF (.NOT.WALL_BC_ON) RETURN
 
-            ! Predicted material pyrolysis is not yet advanced by the GPU
-            ! HT1D solver. Check this before the HVAC exception below so an
-            ! HVAC+pyrolysis case cannot silently skip its solid reaction.
+            ! Predicted material pyrolysis is accepted only for the constrained
+            ! one-reaction GPU HT1D subset; reject unsupported models explicitly.
             DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
                 DO IW=1,MESHES(NM)%N_EXTERNAL_WALL_CELLS+MESHES(NM)%N_INTERNAL_WALL_CELLS
                     WC => MESHES(NM)%WALL(IW)
@@ -31,9 +30,10 @@ MODULE G_INIT
                     IF (WC%SURF_INDEX<1 .OR. WC%SURF_INDEX>SIZE(SURFACE)) CYCLE
                     SF => SURFACE(WC%SURF_INDEX)
                     IF (SF%THERMAL_BC_INDEX/=THERMALLY_THICK .OR. SF%PYROLYSIS_MODEL/=PYROLYSIS_PREDICTED) CYCLE
+                    IF (HT1D_GPU_WALL_ACTIVE(NM,IW)) CYCLE
                     WRITE(LU_ERR,'(A,I0,A,I0,A,A)') 'ERROR: GPU solid pyrolysis is not supported yet, mesh ',NM, &
                         ', wall ',IW,', SURF=',TRIM(SF%ID)
-                    ERROR STOP 'GPU predicted material pyrolysis unavailable; use --c/--gc'
+                    ERROR STOP 'GPU pyrolysis requires one solid reaction, one gaseous product, <=1 inert residue, 1D fixed-thickness wall; use --c/--gc'
                 ENDDO
             ENDDO
 
