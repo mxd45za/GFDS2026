@@ -5,10 +5,11 @@
 MODULE G_INIT
     USE G_MESH_POINTERS
     USE G_CONS
-    USE GLOBAL_CONSTANTS, ONLY: HVAC_SOLVE,PYROLYSIS_PREDICTED
+    USE GLOBAL_CONSTANTS, ONLY: HVAC_SOLVE,PYROLYSIS_PREDICTED,PYROLYSIS_SPECIFIED,NMESHES
     USE DEVICE_VARIABLES, ONLY: N_DEVC
     USE G_POIS, ONLY: INITIALIZE_GPU_POISSON_SOLVER
     USE G_HT1D, ONLY: INITIALIZE_GPU_HT1D,HT1D_GPU_WALL_ACTIVE
+    USE G_CTRL, ONLY: INITIALIZE_GPU_BURN_AWAY
     USE G_ERRO, ONLY: GPU_CREATE_STREAM
     USE CUDAFOR
 
@@ -64,8 +65,16 @@ MODULE G_INIT
                     OB => MESHES(NM)%OBSTRUCTION(N)
                     IF (.NOT.OB%REMOVABLE .AND. .NOT.OB%CONSUMABLE .AND. OB%CTRL_INDEX<=0 .AND. OB%DEVC_INDEX<=0) CYCLE
                     IF (OB%CONSUMABLE) THEN
-                        WRITE(LU_ERR,'(A,I0,A,A)') 'ERROR: GPU dynamic OBST, mesh ',NM,', ID=',TRIM(OB%ID)
-                        ERROR STOP 'GPU consumable OBST is not supported; use --c/--gc'
+                        ! Split obstructions require GPU mesh mass exchange.
+                        IF (OB%THIN .OR. OB%HOLE_FILLER .OR. &
+                            OB%CTRL_INDEX>0 .OR. OB%DEVC_INDEX>0 .OR. &
+                            ANY(OB%SURF_INDEX(-3:-1)/=OB%SURF_INDEX(-3)) .OR. &
+                            ANY(OB%SURF_INDEX(1:3)/=OB%SURF_INDEX(-3)) .OR. &
+                            (OB%SURF_INDEX_INTERIOR/=0 .AND. OB%SURF_INDEX_INTERIOR/=OB%SURF_INDEX(-3))) THEN
+                            WRITE(LU_ERR,'(A,I0,A,A)') 'ERROR: GPU BURN_AWAY setup, mesh ',NM,', ID=',TRIM(OB%ID)
+                            ERROR STOP 'GPU BURN_AWAY requires a non-thin, non-hole, uncontrolled obstruction with one common SURF_ID'
+                        ENDIF
+                        CYCLE
                     ENDIF
                     IF (NMESHES/=1 .OR. OB%THIN .OR. OB%HOLE_FILLER .OR. &
                         OB%I1<=0 .OR. OB%I2>=MESHES(NM)%IBAR .OR. OB%J1<=0 .OR. OB%J2>=MESHES(NM)%JBAR .OR. &
@@ -77,6 +86,63 @@ MODULE G_INIT
                 ENDDO
             ENDDO
         END SUBROUTINE CHECK_GPU_OBST_SETUP
+
+        SUBROUTINE CHECK_GPU_BURN_AWAY_HT1D(NM)
+            INTEGER, INTENT(IN) :: NM
+            INTEGER :: IW,IO,NOM,IC_OTHER,IO_OTHER
+            LOGICAL :: FOUND_WALL,CONSUMABLE_WALL
+            TYPE(WALL_TYPE), POINTER :: WC
+            TYPE(SURFACE_TYPE), POINTER :: SF
+            TYPE(EXTERNAL_WALL_TYPE), POINTER :: EWC
+            TYPE(BOUNDARY_ONE_D_TYPE), POINTER :: ONE_D
+
+            ! Validate consumable walls on both sides of mesh interfaces.
+            DO IW=1,MESHES(NM)%N_EXTERNAL_WALL_CELLS+MESHES(NM)%N_INTERNAL_WALL_CELLS
+                WC => MESHES(NM)%WALL(IW)
+                IF (WC%BOUNDARY_TYPE==NULL_BOUNDARY) CYCLE
+                CONSUMABLE_WALL = .FALSE.
+                IO = WC%OBST_INDEX
+                IF (IO>0 .AND. IO<=MESHES(NM)%N_OBST) CONSUMABLE_WALL = MESHES(NM)%OBSTRUCTION(IO)%CONSUMABLE
+                IF (IW<=MESHES(NM)%N_EXTERNAL_WALL_CELLS) THEN
+                    EWC => MESHES(NM)%EXTERNAL_WALL(IW)
+                    NOM = EWC%NOM
+                    IF (NOM>0) THEN
+                        IC_OTHER = MESHES(NOM)%CELL_INDEX(EWC%IIO_MIN,EWC%JJO_MIN,EWC%KKO_MIN)
+                        IO_OTHER = MESHES(NOM)%CELL(IC_OTHER)%OBST_INDEX
+                        IF (IO_OTHER>0 .AND. IO_OTHER<=MESHES(NOM)%N_OBST) &
+                            CONSUMABLE_WALL = CONSUMABLE_WALL .OR. MESHES(NOM)%OBSTRUCTION(IO_OTHER)%CONSUMABLE
+                    ENDIF
+                ENDIF
+                IF (.NOT.CONSUMABLE_WALL) CYCLE
+                IF (WC%SURF_INDEX<1 .OR. WC%SURF_INDEX>SIZE(SURFACE)) THEN
+                    WRITE(LU_ERR,'(A,I0,A,I0)') 'ERROR: invalid GPU BURN_AWAY surface index, mesh ',NM,', wall ',IW
+                    ERROR STOP 'GPU BURN_AWAY wall has invalid SURF_INDEX'
+                ENDIF
+                SF => SURFACE(WC%SURF_INDEX)
+                IF (.NOT.HT1D_GPU_WALL_ACTIVE(NM,IW) .OR. &
+                    (SF%PYROLYSIS_MODEL/=PYROLYSIS_PREDICTED .AND. SF%PYROLYSIS_MODEL/=PYROLYSIS_SPECIFIED) .OR. &
+                    SF%N_LPC>0 .OR. SF%PART_INDEX>0) THEN
+                    WRITE(LU_ERR,'(A,I0,A,I0,A,A)') 'ERROR: GPU BURN_AWAY needs supported HT1D pyrolysis, mesh ',NM, &
+                        ', wall ',IW,', SURF=',TRIM(SF%ID)
+                    ERROR STOP 'GPU BURN_AWAY supports GPU HT1D predicted or specified burning without particle coupling'
+                ENDIF
+            ENDDO
+
+            DO IO=1,MESHES(NM)%N_OBST
+                IF (.NOT.MESHES(NM)%OBSTRUCTION(IO)%CONSUMABLE) CYCLE
+                FOUND_WALL = .FALSE.
+                DO IW=1,MESHES(NM)%N_EXTERNAL_WALL_CELLS+MESHES(NM)%N_INTERNAL_WALL_CELLS
+                    WC => MESHES(NM)%WALL(IW)
+                    IF (WC%OBST_INDEX/=IO .OR. WC%BOUNDARY_TYPE==NULL_BOUNDARY) CYCLE
+                    FOUND_WALL = .TRUE.
+                ENDDO
+                IF (.NOT.FOUND_WALL) THEN
+                    WRITE(LU_ERR,'(A,I0,A,A)') 'ERROR: GPU BURN_AWAY has no exposed wall, mesh ',NM,', ID=', &
+                        TRIM(MESHES(NM)%OBSTRUCTION(IO)%ID)
+                    ERROR STOP 'GPU BURN_AWAY requires exposed HT1D walls'
+                ENDIF
+            ENDDO
+        END SUBROUTINE CHECK_GPU_BURN_AWAY_HT1D
 
         SUBROUTINE CHECK_GPU_RAMP_SETUP
             INTEGER :: IS,N
@@ -788,6 +854,10 @@ MODULE G_INIT
             CELL_SOLID      = CELL_SOLID_H
             CELL_EXTERIOR   = CELL_EXTERIOR_H
             GM%CELL_SOLID_PREV_H = CELL_SOLID_H
+            ALLOCATE(GM%CELL_WALL_INDEX_PREV_H(GPU_CELL_LB:GPU_CELL_UB,-3:3))
+            ALLOCATE(GM%CELL_EDGE_INDEX_PREV_H(GPU_CELL_LB:GPU_CELL_UB,1:12))
+            GM%CELL_WALL_INDEX_PREV_H = CELL_WALL_INDEX_H
+            GM%CELL_EDGE_INDEX_PREV_H = CELL_EDGE_INDEX_H
             GM%INTERPOLATED_MESHD = INTERPOLATED_MESH
             CELL_I = CELL_I_H
             CELL_J = CELL_J_H
@@ -1562,6 +1632,8 @@ MODULE G_INIT
 
             CALL INITIALIZE_GPU_OMESHES(NM)
             CALL INITIALIZE_GPU_HT1D(NM)
+            CALL CHECK_GPU_BURN_AWAY_HT1D(NM)
+            CALL INITIALIZE_GPU_BURN_AWAY(NM)
 
             ALLOCATE(GM%CELL_INDEXD(0:IBP1,0:JBP1,0:KBP1))
             ALLOCATE(GM%PRESSURE_ZONED(0:IBP1,0:JBP1,0:KBP1))

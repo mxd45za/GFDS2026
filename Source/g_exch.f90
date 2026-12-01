@@ -6,12 +6,135 @@ MODULE G_EXCH
     USE G_MESH_POINTERS
     USE G_CONS
     USE G_MESH, ONLY: GPU_MESH_TYPE,GPU_OMESH_TYPE,GPU_MESHES,HT1D_BACKSIDE_FIELD_COUNT
+    USE G_CTRL, ONLY: PROCESS_GPU_BURN_AWAY_RECV,SYNC_GPU_BURN_AWAY_RETURN
     USE G_PART, ONLY: GPU_PARTICLE_MESH_EXCHANGE
     USE MPI_F08, ONLY: MPI_REQUEST
     USE G_ERRO, ONLY: GPU_WAIT,GPU_WAIT_ALL,GPU_MPI_IRECV,GPU_MPI_ISEND,GPU_MPI_WAITALL
     USE CUDAFOR
     INTEGER, PARAMETER :: HT1D_EXCHANGE_THREADS = 128
     CONTAINS
+
+        ! Exchange BURN_AWAY mass loss, then return updated owner masses.
+        SUBROUTINE GPU_MESH_EXCHANGE_BURN_AWAY
+            IMPLICIT NONE
+
+            INTEGER :: NM,NOM,N_REQ,N_REQ_MAX,STATUS,PHASE
+            TYPE(MPI_REQUEST), ALLOCATABLE :: REQUEST(:)
+            TYPE(GPU_OMESH_TYPE), POINTER :: GOM_LOCAL,GOM_TARGET
+            REAL(EB) :: TNOW,EXCHANGE_TIME
+
+            IF (.NOT.GPU_DEVICE_ON .OR. .NOT.EXCHANGE_OBST_MASS .OR. .NOT.ALLOCATED(GPU_MESHES)) RETURN
+            TNOW = CURRENT_TIME()
+            N_REQ_MAX = MAX(1,2*NMESHES*NMESHES)
+            ALLOCATE(REQUEST(N_REQ_MAX))
+
+            ! Finish pack kernels before MPI reads the device buffers.
+            CALL GPU_WAIT_ALL
+            N_REQ = 0
+            DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+                DO NOM=1,NMESHES
+                    IF (NM==NOM .OR. PROCESS(NOM)==MY_RANK) CYCLE
+                    GOM_LOCAL => GPU_MESHES(NM)%OMESH(NOM)
+                    IF (.NOT.ALLOCATED(GOM_LOCAL%BURN_AWAY_RECV_D)) CYCLE
+                    IF (SIZE(GOM_LOCAL%BURN_AWAY_RECV_D)<=0) CYCLE
+                    N_REQ = N_REQ + 1
+                    CALL GPU_MPI_IRECV(GOM_LOCAL%BURN_AWAY_RECV_D,SIZE(GOM_LOCAL%BURN_AWAY_RECV_D), &
+                                       PROCESS(NOM),NOM,REQUEST(N_REQ))
+                ENDDO
+            ENDDO
+            DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+                DO NOM=1,NMESHES
+                    IF (NM==NOM) CYCLE
+                    GOM_LOCAL => GPU_MESHES(NM)%OMESH(NOM)
+                    IF (.NOT.ALLOCATED(GOM_LOCAL%BURN_AWAY_SEND_D)) CYCLE
+                    IF (PROCESS(NOM)==MY_RANK) THEN
+                        GOM_TARGET => GPU_MESHES(NOM)%OMESH(NM)
+                        IF (.NOT.ALLOCATED(GOM_TARGET%BURN_AWAY_RECV_D)) &
+                            ERROR STOP 'GPU BURN_AWAY same-rank receive package is not allocated'
+                        IF (SIZE(GOM_LOCAL%BURN_AWAY_SEND_D)/=SIZE(GOM_TARGET%BURN_AWAY_RECV_D)) &
+                            ERROR STOP 'GPU BURN_AWAY same-rank package sizes do not match'
+                        STATUS = cudaMemcpyAsync(GOM_TARGET%BURN_AWAY_RECV_D,GOM_LOCAL%BURN_AWAY_SEND_D, &
+                            SIZE(GOM_LOCAL%BURN_AWAY_SEND_D),cudaMemcpyDeviceToDevice,GPU_MESHES(NOM)%STRM)
+                        IF (STATUS/=cudaSuccess) ERROR STOP 'GPU BURN_AWAY same-rank device copy failed'
+                    ELSE
+                        N_REQ = N_REQ + 1
+                        CALL GPU_MPI_ISEND(GOM_LOCAL%BURN_AWAY_SEND_D,SIZE(GOM_LOCAL%BURN_AWAY_SEND_D), &
+                                           PROCESS(NOM),NM,REQUEST(N_REQ))
+                    ENDIF
+                ENDDO
+            ENDDO
+            CALL GPU_WAIT_ALL
+            IF (N_REQ>0) CALL GPU_MPI_WAITALL(REQUEST(1:N_REQ))
+
+            ! Apply incoming losses before packing owner masses.
+            DO PHASE=1,3
+                DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+                    DO NOM=1,NMESHES
+                        GOM_LOCAL => GPU_MESHES(NM)%OMESH(NOM)
+                        IF (.NOT.ALLOCATED(GOM_LOCAL%BURN_AWAY_RECV_D)) CYCLE
+                        CALL PROCESS_GPU_BURN_AWAY_RECV(NM,NOM,PHASE)
+                    ENDDO
+                ENDDO
+            ENDDO
+            CALL GPU_WAIT_ALL
+
+            ! Return owner masses in the original sender's NIC_S order.
+            N_REQ = 0
+            DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+                DO NOM=1,NMESHES
+                    IF (NM==NOM .OR. PROCESS(NOM)==MY_RANK) CYCLE
+                    GOM_LOCAL => GPU_MESHES(NM)%OMESH(NOM)
+                    IF (.NOT.ALLOCATED(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D)) CYCLE
+                    N_REQ = N_REQ + 1
+                    CALL GPU_MPI_IRECV(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D,SIZE(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D), &
+                                       PROCESS(NOM),NOM,REQUEST(N_REQ))
+                ENDDO
+            ENDDO
+            DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+                DO NOM=1,NMESHES
+                    IF (NM==NOM) CYCLE
+                    GOM_LOCAL => GPU_MESHES(NM)%OMESH(NOM)
+                    IF (PROCESS(NOM)==MY_RANK) THEN
+                        IF (.NOT.ALLOCATED(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D)) CYCLE
+                        GOM_TARGET => GPU_MESHES(NOM)%OMESH(NM)
+                        IF (.NOT.ALLOCATED(GOM_TARGET%BURN_AWAY_RETURN_SEND_D)) &
+                            ERROR STOP 'GPU BURN_AWAY same-rank return package is not allocated'
+                        IF (SIZE(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D)/=SIZE(GOM_TARGET%BURN_AWAY_RETURN_SEND_D)) &
+                            ERROR STOP 'GPU BURN_AWAY same-rank return package sizes do not match'
+                        STATUS = cudaMemcpyAsync(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D,GOM_TARGET%BURN_AWAY_RETURN_SEND_D, &
+                            SIZE(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D),cudaMemcpyDeviceToDevice,GPU_MESHES(NM)%STRM)
+                        IF (STATUS/=cudaSuccess) ERROR STOP 'GPU BURN_AWAY same-rank return copy failed'
+                    ENDIF
+                ENDDO
+            ENDDO
+            ! Access only owner meshes local to this MPI rank.
+            DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+                DO NOM=1,NMESHES
+                    IF (NM==NOM .OR. PROCESS(NOM)==MY_RANK) CYCLE
+                    GOM_LOCAL => GPU_MESHES(NM)%OMESH(NOM)
+                    IF (.NOT.ALLOCATED(GOM_LOCAL%BURN_AWAY_RETURN_SEND_D)) CYCLE
+                    N_REQ = N_REQ + 1
+                    CALL GPU_MPI_ISEND(GOM_LOCAL%BURN_AWAY_RETURN_SEND_D,SIZE(GOM_LOCAL%BURN_AWAY_RETURN_SEND_D), &
+                                       PROCESS(NOM),NM,REQUEST(N_REQ))
+                ENDDO
+            ENDDO
+            CALL GPU_WAIT_ALL
+            IF (N_REQ>0) CALL GPU_MPI_WAITALL(REQUEST(1:N_REQ))
+
+            DO NM=LOWER_MESH_INDEX,UPPER_MESH_INDEX
+                DO NOM=1,NMESHES
+                    GOM_LOCAL => GPU_MESHES(NM)%OMESH(NOM)
+                    IF (.NOT.ALLOCATED(GOM_LOCAL%BURN_AWAY_RETURN_RECV_D)) CYCLE
+                    CALL SYNC_GPU_BURN_AWAY_RETURN(NM,NOM)
+                ENDDO
+            ENDDO
+            CALL GPU_WAIT_ALL
+
+            DEALLOCATE(REQUEST)
+            EXCHANGE_TIME = CURRENT_TIME()-TNOW
+            IF (ALLOCATED(T_USED)) T_USED(11) = T_USED(11)+EXCHANGE_TIME
+            MESH_EXCHANGE_WALL_TIME = MESH_EXCHANGE_WALL_TIME+EXCHANGE_TIME
+        END SUBROUTINE GPU_MESH_EXCHANGE_BURN_AWAY
 
         SUBROUTINE GPU_MESH_EXCHANGE_PARTICLES(T)
             REAL(EB), INTENT(IN) :: T
