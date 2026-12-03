@@ -638,12 +638,14 @@ MODULE G_CTRL
                     GM%WALL_SF_PREV_H(IW)==WALL(IW)%SURF_INDEX) THEN
                     IF (.NOT.ALLOCATED(GM%BURN_AWAY_WALL_OBST_PREV_H)) CYCLE
                     BURN_AWAY_OWNER = 0
-                    IF (WALL(IW)%OBST_INDEX>0 .AND. WALL(IW)%OBST_INDEX<=MESHES(NM)%N_OBST) THEN
+                    IF (GM%BURN_AWAY_WALL_REMOTE_MESH_H(IW)==0 .AND. &
+                        WALL(IW)%OBST_INDEX>0 .AND. WALL(IW)%OBST_INDEX<=MESHES(NM)%N_OBST) THEN
                         IF (MESHES(NM)%OBSTRUCTION(WALL(IW)%OBST_INDEX)%CONSUMABLE) BURN_AWAY_OWNER = WALL(IW)%OBST_INDEX
                     ENDIF
                     IF (GM%BURN_AWAY_WALL_OBST_PREV_H(IW)==BURN_AWAY_OWNER) CYCLE
                 ENDIF
                 N = N + 1
+                IF (N>NW) ERROR STOP 'GPU wall synchronization count mismatch'
                 WALL_INDEX_H(N) = IW
                 BURN_AWAY_OWNER = 0
                 IF (GM%BURN_AWAY_WALL_REMOTE_MESH_H(IW)==0 .AND. &
@@ -724,6 +726,7 @@ MODULE G_CTRL
                         SIZE(BOUNDARY_PROP1(WALL(IW)%B1_INDEX)%QDOTPP_INT)))
                 ENDIF
             ENDDO
+            IF (N/=NW) ERROR STOP 'GPU wall synchronization count mismatch'
             ALLOCATE(WALL_INDEX_D(NW),WALL_INT_D(1:5,NW),WALL_REAL_D(1:22,NW))
             ALLOCATE(WALL_WORK_D(NW),WALL_AUX_D(1:N_AUX,NW))
             WALL_INDEX_D = WALL_INDEX_H
