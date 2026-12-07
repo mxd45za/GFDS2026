@@ -511,7 +511,7 @@ MODULE G_HT1D
 
                 X_H(BASE:BASE+NWP) = ONE_D%X(0:NWP)
                 TMP_H(BASE:BASE+NWP+1) = ONE_D%TMP(0:NWP+1)
-                IF (SF%HT_DIM==1) THEN
+                IF (SF%HT_DIM==1 .AND. ONE_D%PYROLYSIS_MODEL/=PYROLYSIS_PREDICTED .AND. .NOT.SF%VARIABLE_THICKNESS) THEN
                     LAYER_INDEX_H(BASE:BASE+NWP+1) = SF%LAYER_INDEX(0:NWP+1)
                     DO I=1,NWP
                         DX_H(BASE+I) = SF%DX(I)

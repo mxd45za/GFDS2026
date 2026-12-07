@@ -157,7 +157,7 @@ MODULE G_CTRL
             DO IO=1,N_OBST
                 OB => MESHES(NM)%OBSTRUCTION(IO)
                 OBST_MASS_H(IO) = MAX(0._EB,OB%MASS)
-                IF (OB%CONSUMABLE) EVENT_FLAG_H(IO) = 0
+                IF (OB%CONSUMABLE .AND. .NOT.OB%HIDDEN) EVENT_FLAG_H(IO) = 0
             ENDDO
             EVENT_ID_H = 0
             EVENT_COUNT_H = 0
@@ -535,7 +535,7 @@ MODULE G_CTRL
 
         NC = 0
         DO IC=1,GM%CELL_UB
-            IF (GM%CELL_SOLID_PREV_H(IC) .NEQV. CELL(IC)%SOLID .OR. &
+            IF ((GM%CELL_SOLID_PREV_H(IC) .NEQV. CELL(IC)%SOLID) .OR. &
                 ANY(GM%CELL_WALL_INDEX_PREV_H(IC,:)/=CELL(IC)%WALL_INDEX(:)) .OR. &
                 ANY(GM%CELL_EDGE_INDEX_PREV_H(IC,:)/=CELL(IC)%EDGE_INDEX(:))) NC = NC + 1
         ENDDO
@@ -562,9 +562,10 @@ MODULE G_CTRL
             ALLOCATE(CELL_ZZ_H(1:MAX(1,N_TOTAL_SCALARS),NC),CELL_ZZS_H(1:MAX(1,N_TOTAL_SCALARS),NC))
             N = 0
             DO IC=1,GM%CELL_UB
-                IF (GM%CELL_SOLID_PREV_H(IC) .EQV. CELL(IC)%SOLID .AND. &
+                IF ((GM%CELL_SOLID_PREV_H(IC) .EQV. CELL(IC)%SOLID) .AND. &
                     ALL(GM%CELL_WALL_INDEX_PREV_H(IC,:)==CELL(IC)%WALL_INDEX(:)) .AND. &
                     ALL(GM%CELL_EDGE_INDEX_PREV_H(IC,:)==CELL(IC)%EDGE_INDEX(:))) CYCLE
+                IF (N>=NC) ERROR STOP 'GPU cell update exceeds allocated count'
                 N = N + 1
                 CELL_INDEX_H(N) = IC
                 CI_H(N) = CELL(IC)%I
@@ -583,6 +584,10 @@ MODULE G_CTRL
                 ENDIF
             ENDDO
 
+            IF (N/=NC) THEN
+                WRITE(LU_ERR,'(A,I0,A,I0,A,I0)') 'GPU cell update count mismatch: mesh=',NM,', allocated=',NC,', packed=',N
+                ERROR STOP 'GPU cell update count mismatch'
+            ENDIF
             ALLOCATE(CI_D(NC),CJ_D(NC),CK_D(NC),CELL_SOLID_D(NC),CELL_WALL_D(-3:3,NC),CELL_EDGE_D(1:12,NC), &
                      CELL_RHO_D(NC),CELL_RHOS_D(NC), &
                      CELL_TMP_D(NC),CELL_RSUM_D(NC))
@@ -794,6 +799,7 @@ MODULE G_CTRL
         REAL(EB), DEVICE :: RSUMD(0:IBP1_IN,0:JBP1_IN,0:*)
         REAL(EB), DEVICE :: ZZD(0:IBP1_IN,0:JBP1_IN,0:KBP1_IN,1:*),ZZSD(0:IBP1_IN,0:JBP1_IN,0:KBP1_IN,1:*)
         INTEGER :: N,I,J,K,IC,NS
+        LOGICAL :: RESET_STATE
 
         N = (BLOCKIDX%X-1)*BLOCKDIM%X + THREADIDX%X
         IF (N>NC) RETURN
@@ -801,9 +807,12 @@ MODULE G_CTRL
         J = CJ(N)
         K = CK(N)
         IC = CELL_INDEXD(I,J,K)
+        RESET_STATE = SOLID_D(IC) .NEQV. SOLID_H(N)
         SOLID_D(IC) = SOLID_H(N)
         CELL_WALL_INDEX_D(IC,:) = WALL_INDEX_H(:,N)
         CELL_EDGE_INDEX_D(IC,:) = EDGE_INDEX_H(:,N)
+        ! A changed wall/edge map does not reinitialize an existing gas cell.
+        IF (.NOT.RESET_STATE) RETURN
         RHOD(I,J,K) = RHO_H(N)
         RHOSD(I,J,K) = RHOS_H(N)
         IF (UPDATE_TMP==1) TMPD(I,J,K) = TMP_H(N)

@@ -1352,6 +1352,9 @@ MODULE G_VELO
             CALL CHECK_STABILITY_GPU(DT,DT_NEW,T,NM)
 
             IF (DT_NEW(NM)<DT_INITIAL*LIMITING_DT_RATIO .AND. (T+DT_NEW(NM)<(T_END-TWO_EPSILON_EB))) THEN
+                WRITE(LU_ERR,'(A,I0,A,ES12.4,A,ES12.4,A,ES12.4,A,3(I0,1X),A,ES12.4,A,3(I0,1X))') &
+                    'Stability stop: mesh=',NM,', DT=',DT_NEW(NM),', limit=',DT_INITIAL*LIMITING_DT_RATIO, &
+                    ', CFL=',CFL,', cell=',ICFL,JCFL,KCFL,', VN=',VN,', cell=',I_VN,J_VN,K_VN
                 STOP_STATUS = INSTABILITY_STOP
             ENDIF
 
@@ -2738,6 +2741,8 @@ MODULE G_VELO
                         BOUNDARY_TYPE_P = WALL_TOPO(IWM)%BOUNDARY_TYPE
                         SURF_INDEXP     = WALL_SF_INDEX(IWM)
                     ENDIF
+
+                    IF (BOUNDARY_TYPE_M==NULL_BOUNDARY .AND. BOUNDARY_TYPE_P==NULL_BOUNDARY) CYCLE
 
                     IF (ICD == 1) THEN
                         NOM_ICD = EDGE_NOM_1(IE)
