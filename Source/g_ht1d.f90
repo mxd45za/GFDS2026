@@ -3,7 +3,7 @@
 ! Purpose: GPU HT1D heat transfer and pyrolysis.
 !------------------------------------------------------------------------------
 MODULE G_HT1D
-    USE PRECISION_PARAMETERS, ONLY: EB
+    USE PRECISION_PARAMETERS, ONLY: EB,MAX_LAYERS
     USE GLOBAL_CONSTANTS, ONLY: CHECK_FO,WALL_INCREMENT,PYROLYSIS_NONE,PYROLYSIS_SOLID,PYROLYSIS_PREDICTED, &
                                 PYROLYSIS_SPECIFIED,SOLID_BOUNDARY,NULL_BOUNDARY,R0, &
                                 SURF_CARTESIAN,THERMALLY_THICK,SIGMA,TWO_EPSILON_EB, &
@@ -147,10 +147,10 @@ MODULE G_HT1D
             TYPE(BOUNDARY_ONE_D_TYPE), INTENT(IN) :: ONE_D
             TYPE(MATERIAL_TYPE), POINTER :: ML
             INTEGER :: N,MAT,REACTING_MATERIALS,GAS_COUNT,GAS_INDEX,RESIDUE_MATERIAL
-            REAL(EB) :: PRODUCT_MASS,RESIDUE_VOLUME_RATIO
+            REAL(EB) :: PRODUCT_MASS
 
             HT1D_PREDICTED_PYROLYSIS_SUPPORTED = .FALSE.
-            IF (ONE_D%N_LAYERS/=1 .OR. ONE_D%N_MATL<1) RETURN
+            IF (ONE_D%N_LAYERS<1 .OR. ONE_D%N_LAYERS>MAX_LAYERS .OR. ONE_D%N_MATL<1) RETURN
             IF (.NOT.ALLOCATED(ONE_D%MATL_INDEX)) RETURN
 
             REACTING_MATERIALS = 0
@@ -203,12 +203,6 @@ MODULE G_HT1D
                     PRODUCT_MASS = PRODUCT_MASS + ML%NU_RESIDUE(1,1)
                     IF (MATERIAL(RESIDUE_MATERIAL)%N_REACTIONS>0) RETURN
                     IF (FINDLOC(ONE_D%MATL_INDEX(1:ONE_D%N_MATL),RESIDUE_MATERIAL,DIM=1)==0) RETURN
-                    ! The fixed-capacity GPU remesher supports only non-expanding residues.
-                    IF (ML%ALLOW_SWELLING) THEN
-                        IF (ML%RHO_S<=TWO_EPSILON_EB .OR. MATERIAL(RESIDUE_MATERIAL)%RHO_S<=TWO_EPSILON_EB) RETURN
-                        RESIDUE_VOLUME_RATIO = ML%NU_RESIDUE(1,1)*ML%RHO_S/MATERIAL(RESIDUE_MATERIAL)%RHO_S
-                        IF (RESIDUE_VOLUME_RATIO>1._EB+1.E-6_EB) RETURN
-                    ENDIF
                 ENDIF
                 IF (ABS(PRODUCT_MASS-1._EB)>1.E-4_EB) RETURN
             ENDDO
@@ -218,7 +212,7 @@ MODULE G_HT1D
 
         SUBROUTINE INITIALIZE_GPU_HT1D(NM)
             INTEGER, INTENT(IN) :: NM
-            INTEGER :: IW,ITW,IL,I,J,NWP,NMATL,BASE,NODE_TOTAL,MATL_TOTAL,COMP_TOTAL,MATL_LAYER_TOTAL
+            INTEGER :: IW,ITW,IL,I,J,NWP,NWP_CAP,NMATL,BASE,NODE_TOTAL,MATL_TOTAL,COMP_TOTAL,MATL_LAYER_TOTAL
             INTEGER :: ITMP
             INTEGER :: GLOBAL_MATL,LOCAL_MATL,NL,RESIDUE_MATERIAL
             INTEGER :: SLOT,TOTAL_WALL,TOTAL_THIN,N_WALL_RECV
@@ -238,6 +232,7 @@ MODULE G_HT1D
             INTEGER, ALLOCATABLE :: MATL_OFFSET_H(:),N_MATL_H(:),LAYER_INDEX_H(:),MATL_INDEX_H(:),MATL_GLOBAL_INDEX_H(:)
             INTEGER, ALLOCATABLE :: MATL_COMP_OFFSET_H(:),MATL_LAYER_OFFSET_H(:),N_LAYERS_H(:)
             INTEGER, ALLOCATABLE :: NWP_CAP_H(:),N_LAYER_CELLS_MAX_H(:)
+            INTEGER, ALLOCATABLE :: N_LAYER_CELLS_LAYER_H(:,:),N_LAYER_CELLS_MAX_LAYER_H(:,:)
             INTEGER, ALLOCATABLE :: PYRO_REACTANT_COMP_H(:),PYRO_RESIDUE_COMP_H(:)
             INTEGER, ALLOCATABLE :: UNIQUE_MATL_H(:)
             INTEGER, ALLOCATABLE :: PYRO_GAS_INDEX_H(:)
@@ -246,6 +241,10 @@ MODULE G_HT1D
             REAL(EB), ALLOCATABLE :: MATL_RHO_S_H(:),MATL_K_S_H(:,:),MATL_C_S_H(:,:)
             REAL(EB), ALLOCATABLE :: MATL_H_H(:,:),MIN_DIFFUSIVITY_H(:),STRETCH_FACTOR_H(:),CELL_SIZE_FACTOR_H(:),CELL_SIZE_H(:)
             REAL(EB), ALLOCATABLE :: SMALLEST_CELL_SIZE_H(:)
+            REAL(EB), ALLOCATABLE :: LAYER_THICKNESS_H(:,:),MIN_LAYER_THICKNESS_LAYER_H(:,:)
+            REAL(EB), ALLOCATABLE :: MIN_DIFFUSIVITY_LAYER_H(:,:),STRETCH_FACTOR_LAYER_H(:,:)
+            REAL(EB), ALLOCATABLE :: CELL_SIZE_FACTOR_LAYER_H(:,:),CELL_SIZE_LAYER_H(:,:)
+            REAL(EB), ALLOCATABLE :: SMALLEST_CELL_SIZE_LAYER_H(:,:),PACKING_RATIO_LAYER_H(:,:)
             INTEGER, ALLOCATABLE :: MATL_SHRINK_H(:),MATL_SWELL_H(:)
             REAL(EB), ALLOCATABLE :: MIN_THICKNESS_H(:)
             REAL(EB), ALLOCATABLE :: PYRO_A_H(:),PYRO_E_H(:),PYRO_N_S_H(:),PYRO_N_T_H(:),PYRO_MAX_RATE_H(:)
@@ -288,9 +287,11 @@ MODULE G_HT1D
                 ONE_D => M%BOUNDARY_ONE_D(M%WALL(IW)%OD_INDEX)
                 SF => SURFACE(M%WALL(IW)%SURF_INDEX)
                 GM%HT1D_N_LINES = GM%HT1D_N_LINES + 1
-                NODE_TOTAL = NODE_TOTAL + NWP + 2
+                NWP_CAP = NWP
+                IF (ONE_D%PYROLYSIS_MODEL==PYROLYSIS_PREDICTED) NWP_CAP = MAX(NWP,ONE_D%N_CELLS_MAX)
+                NODE_TOTAL = NODE_TOTAL + NWP_CAP + 2
                 MATL_TOTAL = MATL_TOTAL + NMATL
-                COMP_TOTAL = COMP_TOTAL + NMATL*(NWP+2)
+                COMP_TOTAL = COMP_TOTAL + NMATL*(NWP_CAP+2)
                 MATL_LAYER_TOTAL = MATL_LAYER_TOTAL + NMATL*ONE_D%N_LAYERS
                 ! A zero source completes in one device substep because the
                 ! CPU reduction is min(TIME_STEP_FACTOR,source_ratio). Expand
@@ -309,9 +310,10 @@ MODULE G_HT1D
                 ONE_D => M%BOUNDARY_ONE_D(M%THIN_WALL(ITW)%OD_INDEX)
                 SF => SURFACE(M%THIN_WALL(ITW)%SURF_INDEX)
                 GM%HT1D_N_LINES = GM%HT1D_N_LINES + 1
-                NODE_TOTAL = NODE_TOTAL + NWP + 2
+                NWP_CAP = NWP
+                NODE_TOTAL = NODE_TOTAL + NWP_CAP + 2
                 MATL_TOTAL = MATL_TOTAL + NMATL
-                COMP_TOTAL = COMP_TOTAL + NMATL*(NWP+2)
+                COMP_TOTAL = COMP_TOTAL + NMATL*(NWP_CAP+2)
                 MATL_LAYER_TOTAL = MATL_LAYER_TOTAL + NMATL*ONE_D%N_LAYERS
                 IF (CHECK_FO .OR. ABS(SF%H_V)>TWO_EPSILON_EB .OR. (ALLOCATED(ONE_D%HEAT_SOURCE) .AND. &
                     ANY(ABS(ONE_D%HEAT_SOURCE(1:ONE_D%N_LAYERS))>TWO_EPSILON_EB))) THEN
@@ -337,6 +339,12 @@ MODULE G_HT1D
             ALLOCATE(N_LAYER_CELLS_MAX_H(1:GM%HT1D_N_LINES),MIN_DIFFUSIVITY_H(1:GM%HT1D_N_LINES), &
                 STRETCH_FACTOR_H(1:GM%HT1D_N_LINES),CELL_SIZE_FACTOR_H(1:GM%HT1D_N_LINES),CELL_SIZE_H(1:GM%HT1D_N_LINES), &
                 SMALLEST_CELL_SIZE_H(1:GM%HT1D_N_LINES))
+            ALLOCATE(N_LAYER_CELLS_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES), &
+                N_LAYER_CELLS_MAX_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES))
+            ALLOCATE(LAYER_THICKNESS_H(MAX_LAYERS,GM%HT1D_N_LINES),MIN_LAYER_THICKNESS_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES), &
+                MIN_DIFFUSIVITY_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES),STRETCH_FACTOR_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES), &
+                CELL_SIZE_FACTOR_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES),CELL_SIZE_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES), &
+                SMALLEST_CELL_SIZE_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES),PACKING_RATIO_LAYER_H(MAX_LAYERS,GM%HT1D_N_LINES))
             ALLOCATE(MATL_OFFSET_H(1:GM%HT1D_N_LINES),N_MATL_H(1:GM%HT1D_N_LINES))
             ALLOCATE(MATL_LAYER_OFFSET_H(1:GM%HT1D_N_LINES),N_LAYERS_H(1:GM%HT1D_N_LINES))
             ALLOCATE(LAYER_INDEX_H(1:GM%HT1D_N_NODES),X_H(1:GM%HT1D_N_NODES))
@@ -413,6 +421,16 @@ MODULE G_HT1D
             CELL_SIZE_FACTOR_H = 1._EB
             CELL_SIZE_H = 0._EB
             SMALLEST_CELL_SIZE_H = 0._EB
+            N_LAYER_CELLS_LAYER_H = 0
+            N_LAYER_CELLS_MAX_LAYER_H = 1
+            LAYER_THICKNESS_H = 0._EB
+            MIN_LAYER_THICKNESS_LAYER_H = 0._EB
+            MIN_DIFFUSIVITY_LAYER_H = 0._EB
+            STRETCH_FACTOR_LAYER_H = 1._EB
+            CELL_SIZE_FACTOR_LAYER_H = 1._EB
+            CELL_SIZE_LAYER_H = 0._EB
+            SMALLEST_CELL_SIZE_LAYER_H = 0._EB
+            PACKING_RATIO_LAYER_H = 1._EB
             UNIQUE_MATL_H = 0
             MATL_COMP_RHO_H = 0._EB
             DENSITY_ADJUST_H = 0._EB
@@ -471,6 +489,8 @@ MODULE G_HT1D
                 EMISSIVITY_F_H(IL) = SF%EMISSIVITY
                 NWP_H(IL) = NWP
                 NWP_CAP_H(IL) = NWP
+                IF (LINE_TYPE_H(IL)==0 .AND. ONE_D%PYROLYSIS_MODEL==PYROLYSIS_PREDICTED) &
+                    NWP_CAP_H(IL) = MAX(NWP,ONE_D%N_CELLS_MAX)
                 N_MATL_H(IL) = NMATL
                 NODE_OFFSET_H(IL) = NODE_TOTAL + 1
                 MATL_OFFSET_H(IL) = MATL_TOTAL + 1
@@ -483,6 +503,18 @@ MODULE G_HT1D
                 CELL_SIZE_FACTOR_H(IL) = ONE_D%CELL_SIZE_FACTOR(1)
                 CELL_SIZE_H(IL) = ONE_D%CELL_SIZE(1)
                 SMALLEST_CELL_SIZE_H(IL) = ONE_D%SMALLEST_CELL_SIZE(1)
+                DO NL=1,ONE_D%N_LAYERS
+                    N_LAYER_CELLS_LAYER_H(NL,IL) = ONE_D%N_LAYER_CELLS(NL)
+                    N_LAYER_CELLS_MAX_LAYER_H(NL,IL) = ONE_D%N_LAYER_CELLS_MAX(NL)
+                    LAYER_THICKNESS_H(NL,IL) = ONE_D%LAYER_THICKNESS(NL)
+                    MIN_LAYER_THICKNESS_LAYER_H(NL,IL) = ONE_D%MIN_LAYER_THICKNESS(NL)
+                    MIN_DIFFUSIVITY_LAYER_H(NL,IL) = ONE_D%MIN_DIFFUSIVITY(NL)
+                    STRETCH_FACTOR_LAYER_H(NL,IL) = ONE_D%STRETCH_FACTOR(NL)
+                    CELL_SIZE_FACTOR_LAYER_H(NL,IL) = ONE_D%CELL_SIZE_FACTOR(NL)
+                    CELL_SIZE_LAYER_H(NL,IL) = ONE_D%CELL_SIZE(NL)
+                    SMALLEST_CELL_SIZE_LAYER_H(NL,IL) = ONE_D%SMALLEST_CELL_SIZE(NL)
+                    PACKING_RATIO_LAYER_H(NL,IL) = SF%PACKING_RATIO(NL)
+                ENDDO
 
                 GM%HT1D_NODE_OFFSET_H(IL) = NODE_OFFSET_H(IL)
                 GM%HT1D_NWP_H(IL) = NWP
@@ -567,7 +599,7 @@ MODULE G_HT1D
                     MATL_COMP_OFFSET_H(MATL_OFFSET_H(IL)+I-1) = COMP_TOTAL + 1
                     GM%HT1D_MATL_COMP_OFFSET_H(MATL_OFFSET_H(IL)+I-1) = COMP_TOTAL + 1
                     MATL_COMP_RHO_H(COMP_TOTAL+1:COMP_TOTAL+NWP+2) = ONE_D%MATL_COMP(I)%RHO(0:NWP+1)
-                    COMP_TOTAL = COMP_TOTAL + NWP + 2
+                    COMP_TOTAL = COMP_TOTAL + NWP_CAP_H(IL) + 2
                 ENDDO
                 IF (LINE_TYPE_H(IL)==0 .AND. ONE_D%PYROLYSIS_MODEL==PYROLYSIS_PREDICTED) THEN
                     DO I=1,NMATL
@@ -596,7 +628,7 @@ MODULE G_HT1D
                     PACKING_RATIO_H(BASE+I) = SF%PACKING_RATIO(NL)
                 ENDDO
 
-                NODE_TOTAL = NODE_TOTAL + NWP + 2
+                NODE_TOTAL = NODE_TOTAL + NWP_CAP_H(IL) + 2
                 MATL_TOTAL = MATL_TOTAL + NMATL
                 MATL_LAYER_TOTAL = MATL_LAYER_TOTAL + NMATL*ONE_D%N_LAYERS
             ENDDO
@@ -776,6 +808,10 @@ MODULE G_HT1D
             ALLOCATE(GM%HT1D_LAYER_INDEX_D(1:GM%HT1D_N_NODES),GM%HT1D_MATL_INDEX_D(1:GM%HT1D_N_MATL_TOTAL))
             ALLOCATE(GM%HT1D_MATL_GLOBAL_INDEX_D(1:GM%HT1D_N_MATL_TOTAL),GM%HT1D_MATL_COMP_OFFSET_D(1:GM%HT1D_N_MATL_TOTAL))
             ALLOCATE(GM%HT1D_MATL_LAYER_OFFSET_D(1:GM%HT1D_N_LINES),GM%HT1D_N_LAYERS_D(1:GM%HT1D_N_LINES))
+            ALLOCATE(GM%HT1D_N_LAYER_CELLS_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_N_LAYER_CELLS_MAX_LAYER_D(MAX_LAYERS,GM%HT1D_N_LINES))
+            ALLOCATE(GM%HT1D_N_LAYER_CELLS_H(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_LAYER_THICKNESS_H(MAX_LAYERS,GM%HT1D_N_LINES))
             ALLOCATE(GM%HT1D_X_D(1:GM%HT1D_N_NODES),GM%HT1D_DX_D(1:GM%HT1D_N_NODES))
             ALLOCATE(GM%HT1D_RDX_D(1:GM%HT1D_N_NODES),GM%HT1D_RDXN_D(1:GM%HT1D_N_NODES))
             ALLOCATE(GM%HT1D_DX_WGT_D(1:GM%HT1D_N_NODES),GM%HT1D_TMP_D(1:GM%HT1D_N_NODES), &
@@ -790,6 +826,14 @@ MODULE G_HT1D
             ALLOCATE(GM%HT1D_MIN_DIFFUSIVITY_D(GM%HT1D_N_LINES),GM%HT1D_STRETCH_FACTOR_D(GM%HT1D_N_LINES), &
                 GM%HT1D_CELL_SIZE_FACTOR_D(GM%HT1D_N_LINES),GM%HT1D_CELL_SIZE_D(GM%HT1D_N_LINES), &
                 GM%HT1D_SMALLEST_CELL_SIZE_D(GM%HT1D_N_LINES))
+            ALLOCATE(GM%HT1D_LAYER_THICKNESS_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_MIN_LAYER_THICKNESS_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_MIN_DIFFUSIVITY_LAYER_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_STRETCH_FACTOR_LAYER_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_CELL_SIZE_FACTOR_LAYER_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_CELL_SIZE_LAYER_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_SMALLEST_CELL_SIZE_LAYER_D(MAX_LAYERS,GM%HT1D_N_LINES), &
+                GM%HT1D_PACKING_RATIO_LAYER_D(MAX_LAYERS,GM%HT1D_N_LINES))
             ALLOCATE(GM%HT1D_REMAP_X_D(GM%HT1D_N_NODES),GM%HT1D_REMAP_DX_D(GM%HT1D_N_NODES), &
                 GM%HT1D_REMAP_TMP_D(GM%HT1D_N_NODES),GM%HT1D_REMAP_Q_S_D(GM%HT1D_N_NODES), &
                 GM%HT1D_REMAP_Q_BASE_D(GM%HT1D_N_NODES), &
@@ -891,6 +935,18 @@ MODULE G_HT1D
             GM%HT1D_MATL_COMP_OFFSET_H = MATL_COMP_OFFSET_H
             GM%HT1D_MATL_LAYER_OFFSET_D = MATL_LAYER_OFFSET_H
             GM%HT1D_N_LAYERS_D = N_LAYERS_H
+            GM%HT1D_N_LAYER_CELLS_D = N_LAYER_CELLS_LAYER_H
+            GM%HT1D_N_LAYER_CELLS_MAX_LAYER_D = N_LAYER_CELLS_MAX_LAYER_H
+            GM%HT1D_LAYER_THICKNESS_D = LAYER_THICKNESS_H
+            GM%HT1D_N_LAYER_CELLS_H = N_LAYER_CELLS_LAYER_H
+            GM%HT1D_LAYER_THICKNESS_H = LAYER_THICKNESS_H
+            GM%HT1D_MIN_LAYER_THICKNESS_D = MIN_LAYER_THICKNESS_LAYER_H
+            GM%HT1D_MIN_DIFFUSIVITY_LAYER_D = MIN_DIFFUSIVITY_LAYER_H
+            GM%HT1D_STRETCH_FACTOR_LAYER_D = STRETCH_FACTOR_LAYER_H
+            GM%HT1D_CELL_SIZE_FACTOR_LAYER_D = CELL_SIZE_FACTOR_LAYER_H
+            GM%HT1D_CELL_SIZE_LAYER_D = CELL_SIZE_LAYER_H
+            GM%HT1D_SMALLEST_CELL_SIZE_LAYER_D = SMALLEST_CELL_SIZE_LAYER_H
+            GM%HT1D_PACKING_RATIO_LAYER_D = PACKING_RATIO_LAYER_H
             GM%HT1D_X_D = X_H
             GM%HT1D_DX_D = DX_H
             GM%HT1D_RDX_D = RDX_H
@@ -1135,6 +1191,7 @@ MODULE G_HT1D
                     ! Apply pyrolysis and remesh before the next conduction substep.
                     CALL HT1D_SHRINK_PYROLYSIS_GPU<<<GRDD,HT1D_THREADS,0,GM%STRM>>>(GM%HT1D_N_LINES, &
                         GM%HT1D_PYRO_REACTANT_COMP_D,GM%HT1D_COEFF_VALID_D,GM%HT1D_NODE_OFFSET_D,GM%HT1D_NWP_D, &
+                        GM%HT1D_N_LAYERS_D,GM%HT1D_LAYER_INDEX_D, &
                         GM%HT1D_MATL_OFFSET_D,GM%HT1D_N_MATL_D,GM%HT1D_MATL_INDEX_D,GM%HT1D_MATL_COMP_OFFSET_D, &
                         GM%HT1D_MATL_COMP_RHO_D,GM%HT1D_MATL_LAYER_OFFSET_D,GM%HT1D_DENSITY_ADJUST_D, &
                         GM%HT1D_MATL_RHO_S_D,GM%HT1D_MATL_SHRINK_D,GM%HT1D_MATL_SWELL_D,GM%HT1D_MIN_THICKNESS_D, &
@@ -1143,14 +1200,16 @@ MODULE G_HT1D
                         GM%HT1D_TMP_G_B_D)
                     CALL HT1D_REMESH_PYROLYSIS_GPU<<<GRDD,HT1D_THREADS,0,GM%STRM>>>(GM%HT1D_N_LINES, &
                         GM%HT1D_PYRO_REACTANT_COMP_D,GM%HT1D_COEFF_VALID_D,GM%HT1D_NODE_OFFSET_D,GM%HT1D_NWP_D, &
-                        GM%HT1D_NWP_CAP_D,GM%HT1D_N_LAYER_CELLS_MAX_D,GM%HT1D_MATL_OFFSET_D,GM%HT1D_N_MATL_D, &
-                        GM%HT1D_MATL_INDEX_D,GM%HT1D_MATL_COMP_OFFSET_D,GM%HT1D_MATL_COMP_RHO_D,GM%HT1D_MATL_H_D, &
-                        GM%HT1D_MIN_DIFFUSIVITY_D,GM%HT1D_STRETCH_FACTOR_D,GM%HT1D_CELL_SIZE_FACTOR_D,GM%HT1D_CELL_SIZE_D, &
-                        GM%HT1D_SMALLEST_CELL_SIZE_D,GM%HT1D_MIN_THICKNESS_D,GM%HT1D_X_D,GM%HT1D_DX_D,GM%HT1D_RDX_D, &
+                        GM%HT1D_NWP_CAP_D,GM%HT1D_N_LAYERS_D,GM%HT1D_N_LAYER_CELLS_D,GM%HT1D_N_LAYER_CELLS_MAX_LAYER_D, &
+                        GM%HT1D_MATL_OFFSET_D,GM%HT1D_N_MATL_D,GM%HT1D_MATL_INDEX_D,GM%HT1D_MATL_COMP_OFFSET_D, &
+                        GM%HT1D_LAYER_INDEX_D,GM%HT1D_MATL_COMP_RHO_D,GM%HT1D_MATL_H_D,GM%HT1D_LAYER_THICKNESS_D, &
+                        GM%HT1D_MIN_LAYER_THICKNESS_D,GM%HT1D_MIN_DIFFUSIVITY_LAYER_D,GM%HT1D_STRETCH_FACTOR_LAYER_D, &
+                        GM%HT1D_CELL_SIZE_FACTOR_LAYER_D,GM%HT1D_CELL_SIZE_LAYER_D,GM%HT1D_SMALLEST_CELL_SIZE_LAYER_D, &
+                        GM%HT1D_PACKING_RATIO_D,GM%HT1D_PACKING_RATIO_LAYER_D,GM%HT1D_X_D,GM%HT1D_DX_D,GM%HT1D_RDX_D, &
                         GM%HT1D_RDXN_D,GM%HT1D_DX_WGT_D,GM%HT1D_TMP_D,GM%HT1D_Q_S_D,GM%HT1D_Q_BASE_D, &
                         GM%HT1D_TMP_F_D,GM%HT1D_TMP_B_D,GM%HT1D_REMAP_X_D,GM%HT1D_REMAP_DX_D,GM%HT1D_REMAP_TMP_D, &
-                        GM%HT1D_REMAP_Q_S_D,GM%HT1D_REMAP_Q_BASE_D, &
-                        GM%HT1D_REMAP_MATL_COMP_RHO_D,GM%HT1D_DXF_D,GM%HT1D_DXB_D,TWO_EPSILON_EB,I_MAX_TEMP)
+                        GM%HT1D_REMAP_Q_S_D,GM%HT1D_REMAP_Q_BASE_D,GM%HT1D_REMAP_MATL_COMP_RHO_D, &
+                        GM%HT1D_DXF_D,GM%HT1D_DXB_D,TWO_EPSILON_EB,I_MAX_TEMP)
                     CALL HT1D_BUILD_MATERIAL_PROPERTIES_GPU<<<GM%HT1D_N_LINES,HT1D_THREADS,0,GM%STRM>>>(GM%HT1D_N_LINES, &
                         GM%HT1D_NODE_OFFSET_D,GM%HT1D_NWP_D,GM%HT1D_MATL_OFFSET_D,GM%HT1D_N_MATL_D,GM%HT1D_LAYER_INDEX_D, &
                         GM%HT1D_MATL_INDEX_D,GM%HT1D_MATL_COMP_OFFSET_D,GM%HT1D_MATL_COMP_RHO_D,GM%HT1D_MATL_LAYER_OFFSET_D, &
@@ -1242,6 +1301,7 @@ MODULE G_HT1D
 
             CALL HT1D_PREDICTED_PYROLYSIS_GPU<<<GM%HT1D_N_LINES,HT1D_THREADS,0,GM%STRM>>>(GM%HT1D_N_LINES, &
                 GM%HT1D_LINE_TYPE_D,GM%HT1D_WALL_INDEX_D,GM%HT1D_COEFF_VALID_D,GM%HT1D_NODE_OFFSET_D,GM%HT1D_NWP_D, &
+                GM%HT1D_N_LAYERS_D,GM%HT1D_LAYER_INDEX_D,GM%HT1D_LAYER_THICKNESS_D,GM%HT1D_MIN_LAYER_THICKNESS_D, &
                 GM%HT1D_DX_D,GM%HT1D_X_D,GM%HT1D_TMP_D,GM%HT1D_Q_S_D,GM%HT1D_MATL_OFFSET_D,GM%HT1D_MATL_INDEX_D, &
                 GM%HT1D_N_MATL_D,GM%HT1D_MATL_COMP_OFFSET_D,GM%HT1D_MATL_COMP_RHO_D,GM%HT1D_PYRO_REACTANT_COMP_D, &
                 GM%HT1D_PYRO_RESIDUE_COMP_D,GM%HT1D_PYRO_GAS_INDEX_D,GM%HT1D_PYRO_A_D,GM%HT1D_PYRO_E_D, &
@@ -1271,17 +1331,19 @@ MODULE G_HT1D
         END SUBROUTINE HT1D_CLEAR_PYRO_FLUX_GPU
 
         ATTRIBUTES(GLOBAL) SUBROUTINE HT1D_PREDICTED_PYROLYSIS_GPU(N_LINES,LINE_TYPE_D,WALL_INDEX_D,LINE_ELIGIBLE_D, &
-            NODE_OFFSET_D,NWP_D,DX_D,X_D,TMP_D,Q_S_D,MATL_OFFSET_D,MATL_INDEX_D,N_MATL_D,MATL_COMP_OFFSET_D,MATL_COMP_RHO_D, &
+            NODE_OFFSET_D,NWP_D,N_LAYERS_D,LAYER_INDEX_D,LAYER_THICKNESS_D,MIN_LAYER_THICKNESS_D, &
+            DX_D,X_D,TMP_D,Q_S_D,MATL_OFFSET_D,MATL_INDEX_D,N_MATL_D,MATL_COMP_OFFSET_D,MATL_COMP_RHO_D, &
             REACTANT_COMP_D,RESIDUE_COMP_D,PYRO_GAS_INDEX_D,PYRO_A_D,PYRO_E_D,PYRO_N_S_D,PYRO_N_T_D,PYRO_MAX_RATE_D, &
             PYRO_NU_GAS_D,PYRO_ADJUST_D,PYRO_NU_RESIDUE_D,PYRO_H_R_D,WALL_M_DOT_ADJUST_D,WALL_M_DOT_ACTUAL_D, &
             WALL_AREA_ADJUST_D,DT_BC,R0_IN,I_MAX_TEMP_IN,N_TRACKED_SPECIES_IN,WALL_LB,WALL_UB,DT_SUB_D,Q_BASE_D, &
             MIN_THICKNESS_D,LINE_ACTIVE_D,COMMIT_FLAG)
             INTEGER, VALUE :: N_LINES,I_MAX_TEMP_IN,N_TRACKED_SPECIES_IN,WALL_LB,WALL_UB,COMMIT_FLAG
             REAL(EB), VALUE :: DT_BC,R0_IN
-            INTEGER, DEVICE :: LINE_TYPE_D(*),WALL_INDEX_D(*),LINE_ELIGIBLE_D(*),NODE_OFFSET_D(*),NWP_D(*)
+            INTEGER, DEVICE :: LINE_TYPE_D(*),WALL_INDEX_D(*),LINE_ELIGIBLE_D(*),NODE_OFFSET_D(*),NWP_D(*),N_LAYERS_D(*),LAYER_INDEX_D(*)
             INTEGER, DEVICE :: MATL_OFFSET_D(*),MATL_INDEX_D(*),N_MATL_D(*),MATL_COMP_OFFSET_D(*)
             INTEGER, DEVICE :: REACTANT_COMP_D(*),RESIDUE_COMP_D(*),PYRO_GAS_INDEX_D(*)
             INTEGER, DEVICE :: LINE_ACTIVE_D(*)
+            REAL(EB), DEVICE :: LAYER_THICKNESS_D(MAX_LAYERS,*),MIN_LAYER_THICKNESS_D(MAX_LAYERS,*)
             REAL(EB), DEVICE :: DX_D(*),X_D(*),TMP_D(*),Q_S_D(*),MATL_COMP_RHO_D(*),MIN_THICKNESS_D(*)
             REAL(EB), DEVICE :: PYRO_A_D(*),PYRO_E_D(*),PYRO_N_S_D(*),PYRO_N_T_D(*),PYRO_MAX_RATE_D(*)
             REAL(EB), DEVICE :: PYRO_NU_GAS_D(*),PYRO_ADJUST_D(*),PYRO_NU_RESIDUE_D(*)
@@ -1290,7 +1352,7 @@ MODULE G_HT1D
             REAL(EB), DEVICE :: WALL_AREA_ADJUST_D(0:*)
             REAL(EB), DEVICE :: DT_SUB_D(*),Q_BASE_D(*)
 
-            INTEGER :: LINE,I,IM,IW,BASE,NWP,NMATL,MATL_BASE,REACT_COMP,RESIDUE_COMP,REACT_MATL,RESIDUE_MATL
+            INTEGER :: LINE,I,IM,IW,BASE,NWP,NMATL,MATL_BASE,REACT_COMP,RESIDUE_COMP,REACT_MATL,RESIDUE_MATL,NL,LAYER
             INTEGER :: GAS_INDEX,ITMP,IERR
             REAL(EB) :: TEMP,RHO_S,RHO_DOT,DELTA_RHO,RATE,FLUX,DT_SAFE,THICKNESS
             LOGICAL :: REMOVE_LAYER
@@ -1306,16 +1368,16 @@ MODULE G_HT1D
             MATL_BASE = MATL_OFFSET_D(LINE)
             NMATL = N_MATL_D(LINE)
             IF (NMATL<1 .OR. DT_BC<=TWO_EPSILON_EB) RETURN
-            ! Force reaction below MIN_LAYER_THICKNESS; remove the line below 0.1 of that value.
-            THICKNESS = 0._EB
-            IF (NWP>0) THICKNESS = X_D(BASE+NWP)-X_D(BASE)
-            REMOVE_LAYER = NWP>0 .AND. THICKNESS<MIN_THICKNESS_D(LINE)
+            NL = N_LAYERS_D(LINE)
+            IF (NL<1 .OR. NL>MAX_LAYERS) RETURN
             ! Predict with the current substep; commit using the accepted substep.
             DT_SAFE = DT_SUB_D(LINE)
             IF (DT_SAFE<=TWO_EPSILON_EB) RETURN
             DO I=THREADIDX%X,NWP,BLOCKDIM%X
                 Q_S_D(BASE+I) = Q_BASE_D(BASE+I)
                 TEMP = MAX(1._EB,TMP_D(BASE+I))
+                LAYER = MAX(1,MIN(NL,LAYER_INDEX_D(BASE+I)))
+                REMOVE_LAYER = LAYER_THICKNESS_D(LAYER,LINE)<MIN_LAYER_THICKNESS_D(LAYER,LINE)
                 DO IM=1,NMATL
                     REACT_MATL = MATL_INDEX_D(MATL_BASE+IM-1)
                     GAS_INDEX = PYRO_GAS_INDEX_D(REACT_MATL)
@@ -1358,16 +1420,18 @@ MODULE G_HT1D
         END SUBROUTINE HT1D_PREDICTED_PYROLYSIS_GPU
 
         ATTRIBUTES(GLOBAL) SUBROUTINE HT1D_SHRINK_PYROLYSIS_GPU(N_LINES,REACTANT_D,VALID_D,NODE_OFFSET_D,NWP_D, &
+            N_LAYERS_D,LAYER_INDEX_D, &
             MATL_OFFSET_D,N_MATL_D,MATL_INDEX_D,COMP_OFFSET_D,RHO_D,LAYER_OFFSET_D,DENSITY_ADJUST_D, &
             MATL_RHO_D,SHRINK_D,SWELL_D,MIN_THICKNESS_D,X_D,DX_D,RDX_D,RDXN_D,DX_WGT_D,DXF_D,DXB_D, &
             TMP_D,Q_S_D,TMP_F_D,TMP_B_D,TMP_G_B_D)
             INTEGER, VALUE :: N_LINES
-            INTEGER, DEVICE :: REACTANT_D(*),VALID_D(*),NODE_OFFSET_D(*),NWP_D(*),MATL_OFFSET_D(*),N_MATL_D(*)
+            INTEGER, DEVICE :: REACTANT_D(*),VALID_D(*),NODE_OFFSET_D(*),NWP_D(*),N_LAYERS_D(*),LAYER_INDEX_D(*)
+            INTEGER, DEVICE :: MATL_OFFSET_D(*),N_MATL_D(*)
             INTEGER, DEVICE :: MATL_INDEX_D(*),COMP_OFFSET_D(*),LAYER_OFFSET_D(*),SHRINK_D(*),SWELL_D(*)
             REAL(EB), DEVICE :: RHO_D(*),DENSITY_ADJUST_D(*),MATL_RHO_D(*),MIN_THICKNESS_D(*)
             REAL(EB), DEVICE :: X_D(*),DX_D(*),RDX_D(*),RDXN_D(*),DX_WGT_D(*),DXF_D(*),DXB_D(*)
             REAL(EB), DEVICE :: TMP_D(*),Q_S_D(*),TMP_F_D(*),TMP_B_D(*),TMP_G_B_D(*)
-            INTEGER :: LINE,BASE,NWP,I,M,MB,CB,MAT,NMATL,LB
+            INTEGER :: LINE,BASE,NWP,I,M,MB,CB,MAT,NMATL,LB,LAYER
             REAL(EB) :: FACTOR,DX_NEW,THICKNESS,RHO_REF
             LOGICAL :: CAN_SHRINK,CAN_SWELL,CELL_ZERO
 
@@ -1386,12 +1450,13 @@ MODULE G_HT1D
             ! Shrink cell volumes, preserve integrated heat, then remesh conservatively.
             DO I=1,NWP
                 FACTOR = 0._EB
+                LAYER = MAX(1,MIN(N_LAYERS_D(LINE),LAYER_INDEX_D(BASE+I)))
                 CAN_SHRINK = .TRUE.
                 CAN_SWELL = .TRUE.
                 DO M=1,NMATL
                     MAT = MATL_INDEX_D(MB+M-1)
                     CB = COMP_OFFSET_D(MB+M-1)
-                    RHO_REF = MATL_RHO_D(MAT)*DENSITY_ADJUST_D(LB+M-1)
+                    RHO_REF = MATL_RHO_D(MAT)*DENSITY_ADJUST_D(LB+(LAYER-1)*NMATL+M-1)
                     FACTOR = FACTOR+MAX(0._EB,RHO_D(CB+I))/RHO_REF
                     IF (RHO_D(CB+I)<=TWO_EPSILON_EB) CYCLE
                     IF (SHRINK_D(MAT)==0) CAN_SHRINK = .FALSE.
@@ -1416,13 +1481,21 @@ MODULE G_HT1D
                 DX_D(BASE+I) = DX_NEW
                 X_D(BASE+I) = THICKNESS
             ENDDO
-            IF (THICKNESS<=TWO_EPSILON_EB .OR. THICKNESS<0.1_EB*MIN_THICKNESS_D(LINE)) THEN
+            IF (THICKNESS<=TWO_EPSILON_EB .OR. &
+                (N_LAYERS_D(LINE)==1 .AND. THICKNESS<0.1_EB*MIN_THICKNESS_D(LINE))) THEN
                 NWP_D(LINE) = 0
                 VALID_D(LINE) = 0
                 TMP_D(BASE:BASE+1) = TMP_G_B_D(LINE)
                 TMP_F_D(LINE) = TMP_G_B_D(LINE)
                 TMP_B_D(LINE) = TMP_G_B_D(LINE)
                 X_D(BASE) = 0._EB
+                X_D(BASE+1) = 0._EB
+                Q_S_D(BASE:BASE+1) = 0._EB
+                DO M=1,NMATL
+                    CB = COMP_OFFSET_D(MB+M-1)
+                    RHO_D(CB) = 0._EB
+                    RHO_D(CB+1) = 0._EB
+                ENDDO
                 RETURN
             ENDIF
             ! Defer node removal until conservative remapping completes.
@@ -1431,6 +1504,392 @@ MODULE G_HT1D
 
 
         ATTRIBUTES(GLOBAL) SUBROUTINE HT1D_REMESH_PYROLYSIS_GPU(N_LINES,REACTANT_D,VALID_D,NODE_OFFSET_D,NWP_D, &
+            NWP_CAP_D,N_LAYERS_D,N_LAYER_CELLS_D,N_LAYER_CELLS_MAX_D,MATL_OFFSET_D,N_MATL_D,MATL_INDEX_D,COMP_OFFSET_D, &
+            LAYER_INDEX_D,RHO_D,MATL_H_D,LAYER_THICKNESS_D,MIN_LAYER_THICKNESS_D,MIN_DIFFUSIVITY_D,STRETCH_FACTOR_D, &
+            CELL_SIZE_FACTOR_D,CELL_SIZE_D,SMALLEST_CELL_SIZE_D,PACKING_RATIO_D,PACKING_RATIO_LAYER_D,X_D,DX_D,RDX_D, &
+            RDXN_D,DX_WGT_D,TMP_D,Q_S_D,Q_BASE_D,TMP_F_D,TMP_B_D,REMAP_X_D,REMAP_DX_D,REMAP_TMP_D,REMAP_Q_S_D, &
+            REMAP_Q_BASE_D,REMAP_RHO_D,DXF_D,DXB_D,EPSILON,I_MAX_TEMP_IN)
+            INTEGER, VALUE :: N_LINES,I_MAX_TEMP_IN
+            REAL(EB), VALUE :: EPSILON
+            INTEGER, DEVICE :: REACTANT_D(*),VALID_D(*),NODE_OFFSET_D(*),NWP_D(*),NWP_CAP_D(*),N_LAYERS_D(*)
+            INTEGER, DEVICE :: N_LAYER_CELLS_D(MAX_LAYERS,*),N_LAYER_CELLS_MAX_D(MAX_LAYERS,*)
+            INTEGER, DEVICE :: MATL_OFFSET_D(*),N_MATL_D(*),MATL_INDEX_D(*),COMP_OFFSET_D(*),LAYER_INDEX_D(*)
+            REAL(EB), DEVICE :: RHO_D(*),MATL_H_D(0:I_MAX_TEMP_IN,1:*)
+            REAL(EB), DEVICE :: LAYER_THICKNESS_D(MAX_LAYERS,*),MIN_LAYER_THICKNESS_D(MAX_LAYERS,*)
+            REAL(EB), DEVICE :: MIN_DIFFUSIVITY_D(MAX_LAYERS,*),STRETCH_FACTOR_D(MAX_LAYERS,*)
+            REAL(EB), DEVICE :: CELL_SIZE_FACTOR_D(MAX_LAYERS,*),CELL_SIZE_D(MAX_LAYERS,*),SMALLEST_CELL_SIZE_D(MAX_LAYERS,*)
+            REAL(EB), DEVICE :: PACKING_RATIO_D(*),PACKING_RATIO_LAYER_D(MAX_LAYERS,*)
+            REAL(EB), DEVICE :: X_D(*),DX_D(*),RDX_D(*),RDXN_D(*),DX_WGT_D(*),TMP_D(*),Q_S_D(*),Q_BASE_D(*)
+            REAL(EB), DEVICE :: TMP_F_D(*),TMP_B_D(*),REMAP_X_D(*),REMAP_DX_D(*),REMAP_TMP_D(*)
+            REAL(EB), DEVICE :: REMAP_Q_S_D(*),REMAP_Q_BASE_D(*),REMAP_RHO_D(*)
+            REAL(EB), DEVICE :: DXF_D(*),DXB_D(*)
+
+            INTEGER :: LINE,BASE,OLD_NWP,NWP,NWP_NEW,NWP_CAP,NL,N_LAYERS,NMATL,MB,CB,MAT,ITMP,ITER
+            INTEGER :: I,J,M,OLD_CURSOR,NEW_CURSOR,N_OLD,N_NEW,N_MAX,NCELL_START,LEFT_CELL,RIGHT_CELL
+            INTEGER :: OLD_LAYER_CELLS(MAX_LAYERS),NEW_LAYER_CELLS(MAX_LAYERS)
+            REAL(EB) :: OLD_LAYER_START(MAX_LAYERS),OLD_LAYER_THICKNESS(MAX_LAYERS),NEW_LAYER_THICKNESS(MAX_LAYERS)
+            REAL(EB) :: NEW_LAYER_START,THICKNESS,DDSUM,DX_MIN,DX_CELL,DX_SUM,STRETCH,MIN_DIFF,CELL_SIZE,CELL_SIZE_FACTOR
+            REAL(EB) :: OVERLAP,WGT,MASS,H_NODE,T_NODE,T_GUESS,H_S,C_S,CP1,CP2,DENOM,H_CELL,Q_NODE,T_MASS
+            REAL(EB) :: Q_CELL,LEFT_WIDTH,RIGHT_WIDTH
+            LOGICAL :: HAS_ZERO,REMESH,REMESH_LAYER(MAX_LAYERS),LAYER_ZERO
+
+            LINE = (BLOCKIDX%X-1)*BLOCKDIM%X+THREADIDX%X
+            IF (LINE<1 .OR. LINE>N_LINES) RETURN
+            IF (REACTANT_D(LINE)<=0 .OR. VALID_D(LINE)==0) RETURN
+            BASE = NODE_OFFSET_D(LINE)
+            OLD_NWP = NWP_D(LINE)
+            IF (OLD_NWP<1) RETURN
+            NWP_CAP = NWP_CAP_D(LINE)
+            N_LAYERS = MIN(MAX_LAYERS,N_LAYERS_D(LINE))
+            IF (N_LAYERS<1 .OR. NWP_CAP<1) RETURN
+            MB = MATL_OFFSET_D(LINE)
+            NMATL = N_MATL_D(LINE)
+            IF (NMATL<1) RETURN
+
+            HAS_ZERO = .FALSE.
+            OLD_CURSOR = 0
+            THICKNESS = 0._EB
+            DO NL=1,N_LAYERS
+                N_OLD = MAX(0,N_LAYER_CELLS_D(NL,LINE))
+                OLD_LAYER_CELLS(NL) = N_OLD
+                OLD_LAYER_START(NL) = THICKNESS
+                OLD_LAYER_THICKNESS(NL) = MAX(0._EB,LAYER_THICKNESS_D(NL,LINE))
+                OLD_LAYER_THICKNESS(NL) = 0._EB
+                DO I=1,N_OLD
+                    IF (DX_D(BASE+OLD_CURSOR+I)<=EPSILON) THEN
+                        HAS_ZERO = .TRUE.
+                    ELSE
+                        OLD_LAYER_THICKNESS(NL) = OLD_LAYER_THICKNESS(NL)+DX_D(BASE+OLD_CURSOR+I)
+                    ENDIF
+                ENDDO
+                THICKNESS = THICKNESS+OLD_LAYER_THICKNESS(NL)
+                OLD_CURSOR = OLD_CURSOR+N_OLD
+            ENDDO
+            IF (OLD_CURSOR/=OLD_NWP) RETURN
+
+            NWP_NEW = 0
+            REMESH = HAS_ZERO
+            OLD_CURSOR = 0
+            DO NL=1,N_LAYERS
+                N_OLD = OLD_LAYER_CELLS(NL)
+                N_MAX = MAX(1,N_LAYER_CELLS_MAX_D(NL,LINE))
+                THICKNESS = OLD_LAYER_THICKNESS(NL)
+                NEW_LAYER_THICKNESS(NL) = THICKNESS
+                REMESH_LAYER(NL) = .FALSE.
+                N_NEW = N_OLD
+                IF (N_OLD>0 .AND. (THICKNESS<=EPSILON .OR. &
+                    THICKNESS<0.1_EB*MIN_LAYER_THICKNESS_D(NL,LINE))) THEN
+                    N_NEW = 0
+                    NEW_LAYER_THICKNESS(NL) = 0._EB
+                    REMESH_LAYER(NL) = .TRUE.
+                ELSEIF (N_OLD>0) THEN
+                    CELL_SIZE = CELL_SIZE_D(NL,LINE)
+                    STRETCH = MAX(1._EB,STRETCH_FACTOR_D(NL,LINE))
+                    MIN_DIFF = MAX(0._EB,MIN_DIFFUSIVITY_D(NL,LINE))
+                    CELL_SIZE_FACTOR = MAX(0._EB,CELL_SIZE_FACTOR_D(NL,LINE))
+                    IF (CELL_SIZE>0._EB) THEN
+                        N_NEW = MAX(1,NINT(THICKNESS/CELL_SIZE))
+                    ELSEIF (N_MAX==1) THEN
+                        N_NEW = 1
+                    ELSE
+                        N_NEW = 1
+                        DO I=1,N_MAX-1
+                            DDSUM = 0._EB
+                            DO J=1,I
+                                DDSUM = DDSUM+STRETCH**MIN(J-1,I-J)
+                            ENDDO
+                            IF (THICKNESS/DDSUM<CELL_SIZE_FACTOR*SQRT(MIN_DIFF) .OR. I==N_MAX-1) THEN
+                                N_NEW = I
+                                EXIT
+                            ENDIF
+                        ENDDO
+                    ENDIF
+                    N_NEW = MIN(MAX(1,N_NEW),N_MAX)
+                    IF (N_OLD==1 .AND. THICKNESS<LAYER_THICKNESS_D(NL,LINE)) N_NEW=1
+                    IF (N_OLD-N_NEW>1) N_NEW=N_OLD-1
+                    IF (N_NEW/=N_OLD .OR. ANY(DX_D(BASE+OLD_CURSOR+1:BASE+OLD_CURSOR+N_OLD)<=EPSILON)) &
+                        REMESH_LAYER(NL)=.TRUE.
+                    IF (LAYER_THICKNESS_D(NL,LINE)-THICKNESS>1.5_EB*SMALLEST_CELL_SIZE_D(NL,LINE)) &
+                        REMESH_LAYER(NL)=.TRUE.
+                ENDIF
+                NEW_LAYER_CELLS(NL) = N_NEW
+                IF (REMESH_LAYER(NL)) REMESH=.TRUE.
+                NWP_NEW=NWP_NEW+N_NEW
+                OLD_CURSOR=OLD_CURSOR+N_OLD
+            ENDDO
+
+            IF (NWP_NEW>NWP_CAP) RETURN
+            THICKNESS=SUM(NEW_LAYER_THICKNESS(1:N_LAYERS))
+            IF (NWP_NEW==0 .OR. THICKNESS<=EPSILON) THEN
+                NWP_D(LINE)=0
+                N_LAYER_CELLS_D(:,LINE)=0
+                LAYER_THICKNESS_D(:,LINE)=0._EB
+                VALID_D(LINE)=0
+                X_D(BASE)=0._EB
+                X_D(BASE+1)=0._EB
+                TMP_D(BASE)=TMP_B_D(LINE)
+                TMP_D(BASE+1)=TMP_B_D(LINE)
+                TMP_F_D(LINE)=TMP_B_D(LINE)
+                Q_S_D(BASE:BASE+1)=0._EB
+                DO M=1,NMATL
+                    CB=COMP_OFFSET_D(MB+M-1)
+                    RHO_D(CB)=0._EB
+                    RHO_D(CB+1)=0._EB
+                ENDDO
+                DXF_D(LINE)=0._EB
+                DXB_D(LINE)=0._EB
+                RETURN
+            ENDIF
+
+            IF (.NOT.REMESH) THEN
+                DO NL=1,N_LAYERS
+                    LAYER_THICKNESS_D(NL,LINE)=NEW_LAYER_THICKNESS(NL)
+                ENDDO
+                DO I=1,OLD_NWP
+                    IF (DX_D(BASE+I)<=EPSILON) RETURN
+                    Q_S_D(BASE+I)=Q_S_D(BASE+I)/DX_D(BASE+I)
+                ENDDO
+            ELSE
+                DO I=0,OLD_NWP
+                    REMAP_X_D(BASE+I)=X_D(BASE+I)
+                ENDDO
+                DO I=1,OLD_NWP
+                    REMAP_DX_D(BASE+I)=DX_D(BASE+I)
+                    REMAP_TMP_D(BASE+I)=TMP_D(BASE+I)
+                    REMAP_Q_S_D(BASE+I)=Q_S_D(BASE+I)
+                    REMAP_Q_BASE_D(BASE+I)=Q_BASE_D(BASE+I)*DX_D(BASE+I)
+                ENDDO
+                DO M=1,NMATL
+                    CB=COMP_OFFSET_D(MB+M-1)
+                    DO I=1,OLD_NWP
+                        REMAP_RHO_D(CB+I)=RHO_D(CB+I)
+                    ENDDO
+                ENDDO
+
+                ! Preserve integrated source energy when cells collapse.
+                OLD_CURSOR=0
+                DO NL=1,N_LAYERS
+                    N_OLD=OLD_LAYER_CELLS(NL)
+                    DO I=1,N_OLD
+                        J=OLD_CURSOR+I
+                        IF (REMAP_DX_D(BASE+J)>EPSILON) CYCLE
+                        Q_CELL=REMAP_Q_S_D(BASE+J)
+                        IF (ABS(Q_CELL)<=EPSILON) CYCLE
+                        LEFT_CELL=0
+                        RIGHT_CELL=0
+                        DO M=I-1,1,-1
+                            IF (REMAP_DX_D(BASE+OLD_CURSOR+M)>EPSILON) THEN
+                                LEFT_CELL=OLD_CURSOR+M
+                                EXIT
+                            ENDIF
+                        ENDDO
+                        DO M=I+1,N_OLD
+                            IF (REMAP_DX_D(BASE+OLD_CURSOR+M)>EPSILON) THEN
+                                RIGHT_CELL=OLD_CURSOR+M
+                                EXIT
+                            ENDIF
+                        ENDDO
+                        IF (LEFT_CELL>0 .AND. RIGHT_CELL>0) THEN
+                            LEFT_WIDTH=REMAP_DX_D(BASE+LEFT_CELL)
+                            RIGHT_WIDTH=REMAP_DX_D(BASE+RIGHT_CELL)
+                            REMAP_Q_S_D(BASE+LEFT_CELL)=REMAP_Q_S_D(BASE+LEFT_CELL)+Q_CELL*LEFT_WIDTH/(LEFT_WIDTH+RIGHT_WIDTH)
+                            REMAP_Q_S_D(BASE+RIGHT_CELL)=REMAP_Q_S_D(BASE+RIGHT_CELL)+Q_CELL*RIGHT_WIDTH/(LEFT_WIDTH+RIGHT_WIDTH)
+                        ELSEIF (LEFT_CELL>0) THEN
+                            REMAP_Q_S_D(BASE+LEFT_CELL)=REMAP_Q_S_D(BASE+LEFT_CELL)+Q_CELL
+                        ELSEIF (RIGHT_CELL>0) THEN
+                            REMAP_Q_S_D(BASE+RIGHT_CELL)=REMAP_Q_S_D(BASE+RIGHT_CELL)+Q_CELL
+                        ENDIF
+                        REMAP_Q_S_D(BASE+J)=0._EB
+                    ENDDO
+                    OLD_CURSOR=OLD_CURSOR+N_OLD
+                ENDDO
+
+                ! Rebuild each layer independently; deleted layers have zero cells.
+                NEW_CURSOR=0
+                NEW_LAYER_START=0._EB
+                OLD_CURSOR=0
+                DO NL=1,N_LAYERS
+                    N_OLD=OLD_LAYER_CELLS(NL)
+                    N_NEW=NEW_LAYER_CELLS(NL)
+                    THICKNESS=NEW_LAYER_THICKNESS(NL)
+                    LAYER_THICKNESS_D(NL,LINE)=THICKNESS
+                    N_LAYER_CELLS_D(NL,LINE)=N_NEW
+                    IF (N_NEW>0) THEN
+                        STRETCH=MAX(1._EB,STRETCH_FACTOR_D(NL,LINE))
+                        IF (CELL_SIZE_D(NL,LINE)>0._EB) THEN
+                            DX_MIN=THICKNESS/REAL(N_NEW,EB)
+                        ELSE
+                            DDSUM=0._EB
+                            DO I=1,N_NEW
+                                DDSUM=DDSUM+STRETCH**MIN(I-1,N_NEW-I)
+                            ENDDO
+                            DX_MIN=THICKNESS/DDSUM
+                        ENDIF
+                        DX_SUM=0._EB
+                        X_D(BASE+NEW_CURSOR)=NEW_LAYER_START
+                        DO I=1,N_NEW
+                            IF (REMESH_LAYER(NL)) THEN
+                                IF (I<N_NEW .AND. CELL_SIZE_D(NL,LINE)<=0._EB) THEN
+                                    DX_CELL=DX_MIN*STRETCH**MIN(I-1,N_NEW-I)
+                                ELSEIF (I<N_NEW) THEN
+                                    DX_CELL=DX_MIN
+                                ELSE
+                                    DX_CELL=THICKNESS-DX_SUM
+                                ENDIF
+                            ELSEIF (I<N_NEW) THEN
+                                DX_CELL=REMAP_DX_D(BASE+OLD_CURSOR+I)
+                            ELSE
+                                DX_CELL=THICKNESS-DX_SUM
+                            ENDIF
+                            DX_D(BASE+NEW_CURSOR+I)=DX_CELL
+                            X_D(BASE+NEW_CURSOR+I)=X_D(BASE+NEW_CURSOR+I-1)+DX_CELL
+                            DX_SUM=DX_SUM+DX_CELL
+                            LAYER_INDEX_D(BASE+NEW_CURSOR+I)=NL
+                            PACKING_RATIO_D(BASE+NEW_CURSOR+I)=PACKING_RATIO_LAYER_D(NL,LINE)
+                        ENDDO
+                        SMALLEST_CELL_SIZE_D(NL,LINE)=DX_MIN
+                        NEW_LAYER_START=NEW_LAYER_START+THICKNESS
+                    ELSE
+                        SMALLEST_CELL_SIZE_D(NL,LINE)=0._EB
+                    ENDIF
+                    OLD_CURSOR=OLD_CURSOR+N_OLD
+                    NEW_CURSOR=NEW_CURSOR+N_NEW
+                ENDDO
+                NWP_D(LINE)=NEW_CURSOR
+                NWP_NEW=NEW_CURSOR
+
+                ! Conservative overlap remap of temperature, heat, and each material component.
+                NEW_CURSOR=0
+                OLD_CURSOR=0
+                NEW_LAYER_START=0._EB
+                DO NL=1,N_LAYERS
+                    N_OLD=OLD_LAYER_CELLS(NL)
+                    N_NEW=NEW_LAYER_CELLS(NL)
+                    THICKNESS=NEW_LAYER_THICKNESS(NL)
+                    DO I=1,N_NEW
+                        DX_CELL=DX_D(BASE+NEW_CURSOR+I)
+                        H_NODE=0._EB
+                        T_MASS=0._EB
+                        Q_NODE=0._EB
+                        DO J=1,N_OLD
+                            IF (REMAP_DX_D(BASE+OLD_CURSOR+J)<=EPSILON) CYCLE
+                            OVERLAP=MAX(0._EB,MIN(X_D(BASE+NEW_CURSOR+I)-NEW_LAYER_START, &
+                                REMAP_X_D(BASE+OLD_CURSOR+J)-OLD_LAYER_START(NL)+REMAP_DX_D(BASE+OLD_CURSOR+J))- &
+                                MAX(X_D(BASE+NEW_CURSOR+I-1)-NEW_LAYER_START, &
+                                REMAP_X_D(BASE+OLD_CURSOR+J-1)-OLD_LAYER_START(NL)))
+                            IF (OVERLAP<=0._EB) CYCLE
+                            WGT=OVERLAP/REMAP_DX_D(BASE+OLD_CURSOR+J)
+                            T_MASS=T_MASS+OVERLAP*REMAP_TMP_D(BASE+OLD_CURSOR+J)
+                            Q_NODE=Q_NODE+WGT*REMAP_Q_S_D(BASE+OLD_CURSOR+J)
+                            ITMP=MAX(0,MIN(I_MAX_TEMP_IN-1,INT(REMAP_TMP_D(BASE+OLD_CURSOR+J))))
+                            H_CELL=0._EB
+                            DO M=1,NMATL
+                                CB=COMP_OFFSET_D(MB+M-1)
+                                MAT=MATL_INDEX_D(MB+M-1)
+                                T_GUESS=MATL_H_D(ITMP,MAT)+(REMAP_TMP_D(BASE+OLD_CURSOR+J)-REAL(ITMP,EB))* &
+                                    (MATL_H_D(ITMP+1,MAT)-MATL_H_D(ITMP,MAT))
+                                H_CELL=H_CELL+REMAP_RHO_D(CB+OLD_CURSOR+J)*T_GUESS
+                            ENDDO
+                            H_NODE=H_NODE+OVERLAP*H_CELL
+                        ENDDO
+                        Q_S_D(BASE+NEW_CURSOR+I)=Q_NODE/DX_CELL
+                        Q_BASE_D(BASE+NEW_CURSOR+I)=0._EB
+                        DO J=1,N_OLD
+                            IF (REMAP_DX_D(BASE+OLD_CURSOR+J)<=EPSILON) CYCLE
+                            OVERLAP=MAX(0._EB,MIN(X_D(BASE+NEW_CURSOR+I)-NEW_LAYER_START, &
+                                REMAP_X_D(BASE+OLD_CURSOR+J)-OLD_LAYER_START(NL)+REMAP_DX_D(BASE+OLD_CURSOR+J))- &
+                                MAX(X_D(BASE+NEW_CURSOR+I-1)-NEW_LAYER_START, &
+                                REMAP_X_D(BASE+OLD_CURSOR+J-1)-OLD_LAYER_START(NL)))
+                            IF (OVERLAP<=0._EB) CYCLE
+                            WGT=OVERLAP/REMAP_DX_D(BASE+OLD_CURSOR+J)
+                            Q_BASE_D(BASE+NEW_CURSOR+I)=Q_BASE_D(BASE+NEW_CURSOR+I)+WGT*REMAP_Q_BASE_D(BASE+OLD_CURSOR+J)
+                        ENDDO
+                        Q_BASE_D(BASE+NEW_CURSOR+I)=Q_BASE_D(BASE+NEW_CURSOR+I)/DX_CELL
+                        DO M=1,NMATL
+                            CB=COMP_OFFSET_D(MB+M-1)
+                            MASS=0._EB
+                            DO J=1,N_OLD
+                                IF (REMAP_DX_D(BASE+OLD_CURSOR+J)<=EPSILON) CYCLE
+                                OVERLAP=MAX(0._EB,MIN(X_D(BASE+NEW_CURSOR+I)-NEW_LAYER_START, &
+                                    REMAP_X_D(BASE+OLD_CURSOR+J)-OLD_LAYER_START(NL)+REMAP_DX_D(BASE+OLD_CURSOR+J))- &
+                                    MAX(X_D(BASE+NEW_CURSOR+I-1)-NEW_LAYER_START, &
+                                    REMAP_X_D(BASE+OLD_CURSOR+J-1)-OLD_LAYER_START(NL)))
+                                MASS=MASS+OVERLAP*REMAP_RHO_D(CB+OLD_CURSOR+J)
+                            ENDDO
+                            RHO_D(CB+NEW_CURSOR+I)=MASS/DX_CELL
+                        ENDDO
+                        H_NODE=H_NODE/DX_CELL
+                        T_NODE=MAX(1._EB,T_MASS/DX_CELL)
+                        ITER=0
+                        DO
+                            ITER=ITER+1
+                            ITMP=MAX(0,MIN(I_MAX_TEMP_IN-1,INT(T_NODE)))
+                            H_S=0._EB
+                            CP1=0._EB
+                            CP2=0._EB
+                            DO M=1,NMATL
+                                CB=COMP_OFFSET_D(MB+M-1)
+                                MAT=MATL_INDEX_D(MB+M-1)
+                                IF (RHO_D(CB+NEW_CURSOR+I)<=0._EB) CYCLE
+                                H_S=H_S+(MATL_H_D(ITMP,MAT)+(T_NODE-REAL(ITMP,EB))* &
+                                    (MATL_H_D(ITMP+1,MAT)-MATL_H_D(ITMP,MAT)))*RHO_D(CB+NEW_CURSOR+I)
+                                IF (ITMP>0) CP1=CP1+MATL_H_D(ITMP,MAT)/REAL(ITMP,EB)*RHO_D(CB+NEW_CURSOR+I)
+                                CP2=CP2+MATL_H_D(ITMP+1,MAT)/REAL(ITMP+1,EB)*RHO_D(CB+NEW_CURSOR+I)
+                            ENDDO
+                            C_S=H_S/T_NODE
+                            DENOM=C_S+T_NODE*(CP2-CP1)
+                            IF (ABS(DENOM)<EPSILON) EXIT
+                            T_GUESS=T_NODE+(H_NODE-H_S)/DENOM
+                            IF (ABS(T_GUESS-T_NODE)<0.0001_EB) THEN
+                                T_NODE=T_GUESS
+                                EXIT
+                            ENDIF
+                            IF (ITER>20) THEN
+                                T_NODE=0.5_EB*(T_GUESS+T_NODE)
+                                EXIT
+                            ENDIF
+                            T_NODE=MAX(1._EB,T_GUESS)
+                        ENDDO
+                        TMP_D(BASE+NEW_CURSOR+I)=T_NODE
+                    ENDDO
+                    NEW_LAYER_START=NEW_LAYER_START+THICKNESS
+                    OLD_CURSOR=OLD_CURSOR+N_OLD
+                    NEW_CURSOR=NEW_CURSOR+N_NEW
+                ENDDO
+            ENDIF
+
+            NWP=NWP_D(LINE)
+            IF (NWP<1) RETURN
+            LAYER_INDEX_D(BASE)=LAYER_INDEX_D(BASE+1)
+            PACKING_RATIO_D(BASE)=PACKING_RATIO_D(BASE+1)
+            LAYER_INDEX_D(BASE+NWP+1)=LAYER_INDEX_D(BASE+NWP)
+            PACKING_RATIO_D(BASE+NWP+1)=PACKING_RATIO_D(BASE+NWP)
+            X_D(BASE+NWP+1)=X_D(BASE+NWP)
+            TMP_D(BASE)=2._EB*TMP_F_D(LINE)-TMP_D(BASE+1)
+            TMP_D(BASE+NWP+1)=2._EB*TMP_B_D(LINE)-TMP_D(BASE+NWP)
+            DO M=1,NMATL
+                CB=COMP_OFFSET_D(MB+M-1)
+                RHO_D(CB)=RHO_D(CB+1)
+                RHO_D(CB+NWP+1)=RHO_D(CB+NWP)
+            ENDDO
+            DO I=1,NWP
+                RDX_D(BASE+I)=1._EB/DX_D(BASE+I)
+            ENDDO
+            RDX_D(BASE)=RDX_D(BASE+1)
+            RDX_D(BASE+NWP+1)=RDX_D(BASE+NWP)
+            RDXN_D(BASE)=1._EB/DX_D(BASE+1)
+            RDXN_D(BASE+NWP)=1._EB/DX_D(BASE+NWP)
+            DX_WGT_D(BASE)=0.5_EB
+            DX_WGT_D(BASE+NWP)=0.5_EB
+            DO I=1,NWP-1
+                RDXN_D(BASE+I)=2._EB/(DX_D(BASE+I)+DX_D(BASE+I+1))
+                DX_WGT_D(BASE+I)=DX_D(BASE+I)/(DX_D(BASE+I)+DX_D(BASE+I+1))
+            ENDDO
+            DXF_D(LINE)=DX_D(BASE+1)
+            DXB_D(LINE)=DX_D(BASE+NWP)
+        END SUBROUTINE HT1D_REMESH_PYROLYSIS_GPU
+
+        ATTRIBUTES(GLOBAL) SUBROUTINE HT1D_REMESH_PYROLYSIS_SINGLE_LAYER_GPU(N_LINES,REACTANT_D,VALID_D,NODE_OFFSET_D,NWP_D, &
             NWP_CAP_D,N_LAYER_CELLS_MAX_D,MATL_OFFSET_D,N_MATL_D,MATL_INDEX_D,COMP_OFFSET_D,RHO_D,MATL_H_D, &
             MIN_DIFFUSIVITY_D,STRETCH_FACTOR_D,CELL_SIZE_FACTOR_D,CELL_SIZE_D,SMALLEST_CELL_SIZE_D,MIN_THICKNESS_D, &
             X_D,DX_D,RDX_D,RDXN_D,DX_WGT_D,TMP_D,Q_S_D,Q_BASE_D,TMP_F_D,TMP_B_D,REMAP_X_D,REMAP_DX_D,REMAP_TMP_D, &
@@ -1679,7 +2138,7 @@ MODULE G_HT1D
             ENDDO
             DXF_D(LINE) = DX_D(BASE+1)
             DXB_D(LINE) = DX_D(BASE+NWP)
-        END SUBROUTINE HT1D_REMESH_PYROLYSIS_GPU
+        END SUBROUTINE HT1D_REMESH_PYROLYSIS_SINGLE_LAYER_GPU
 
 
         ATTRIBUTES(GLOBAL) SUBROUTINE HT1D_PREPARE_STEP_GPU(N_LINES,HT_DIM_D,IOR_D,SWEEP_DIRECTION,DT_BC,DT_BC_D, &
@@ -1780,7 +2239,7 @@ MODULE G_HT1D
 
         SUBROUTINE HT1D_SYNC_OUTPUT_D2H(NM)
             INTEGER, INTENT(IN) :: NM
-            INTEGER :: IW,ITW,LINE,BASE,NWP,MATL_BASE,NMATL,N,COMP_BASE
+            INTEGER :: IW,ITW,LINE,BASE,NWP,MATL_BASE,NMATL,N,COMP_BASE,NL
             TYPE(MESH_TYPE), POINTER :: M
             TYPE(WALL_TYPE), POINTER :: WC
             TYPE(THIN_WALL_TYPE), POINTER :: TW
@@ -1802,6 +2261,8 @@ MODULE G_HT1D
             IF (GM%HT1D_HAS_PREDICTED_PYROLYSIS) THEN
                 GM%HT1D_NWP_H = GM%HT1D_NWP_D
                 GM%HT1D_X_H = GM%HT1D_X_D
+                GM%HT1D_N_LAYER_CELLS_H = GM%HT1D_N_LAYER_CELLS_D
+                GM%HT1D_LAYER_THICKNESS_H = GM%HT1D_LAYER_THICKNESS_D
             ENDIF
 
             M => MESHES(NM)
@@ -1819,9 +2280,23 @@ MODULE G_HT1D
                 IF (UBOUND(ONE_D%TMP,1)<NWP+1) CYCLE
                 ONE_D%TMP(0:NWP+1) = GM%HT1D_TMP_H(BASE:BASE+NWP+1)
                 IF (GM%HT1D_PYRO_REACTANT_COMP_H(LINE)>0) THEN
-                    ONE_D%N_LAYER_CELLS(1) = NWP
+                    NL = ONE_D%N_LAYERS
+                    IF (NWP==0) THEN
+                        ONE_D%N_LAYER_CELLS(1:NL)=0
+                        ONE_D%LAYER_THICKNESS(1:NL)=0._EB
+                    ELSE
+                        ONE_D%N_LAYER_CELLS(1:NL) = GM%HT1D_N_LAYER_CELLS_H(1:NL,LINE)
+                        ONE_D%LAYER_THICKNESS(1:NL) = GM%HT1D_LAYER_THICKNESS_H(1:NL,LINE)
+                    ENDIF
+                    IF (ALLOCATED(ONE_D%REMESH_NWP)) ONE_D%REMESH_NWP(1:NL) = ONE_D%N_LAYER_CELLS(1:NL)
+                    IF (ALLOCATED(ONE_D%LAYER_THICKNESS_OLD)) &
+                        ONE_D%LAYER_THICKNESS_OLD(1:NL) = ONE_D%LAYER_THICKNESS(1:NL)
                     ONE_D%X(0:NWP) = GM%HT1D_X_H(BASE:BASE+NWP)
-                    ONE_D%LAYER_THICKNESS(1) = ONE_D%X(NWP)
+                    IF (ALLOCATED(ONE_D%DX_OLD)) THEN
+                        DO N=1,NWP
+                            ONE_D%DX_OLD(N) = ONE_D%X(N)-ONE_D%X(N-1)
+                        ENDDO
+                    ENDIF
                     M%BOUNDARY_PROP1(WC%B1_INDEX)%BURNAWAY = (NWP==0)
                 ENDIF
                 MATL_BASE = GM%HT1D_MATL_OFFSET_H(LINE)
